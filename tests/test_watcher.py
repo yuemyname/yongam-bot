@@ -21,6 +21,7 @@ from watcher import (
     booking_url_for_session,
     extract_seat_snapshot,
     extract_sessions,
+    rate_limit_backoff_seconds,
 )
 
 
@@ -34,6 +35,7 @@ def make_config(project_dir: Path) -> Config:
                 "DYNAMIC_DATE_WINDOW=false",
                 "TARGET_START_DATE=2026-08-26",
                 "TARGET_END_DATE=2026-08-26",
+                "CGV_REQUEST_SPACING_SECONDS=0",
                 "STRICT_IMAX_MATCH=true",
                 "SUBSCRIPTIONS_ENABLED=false",
             ]
@@ -355,6 +357,16 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.state_file, volume_dir.resolve() / "notified.json")
             self.assertEqual(config.log_file, volume_dir.resolve() / "watcher.log")
 
+    def test_rate_limit_backoff_grows_and_caps_at_two_hours(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = make_config(Path(temporary))
+
+            self.assertEqual(rate_limit_backoff_seconds(config, 0), 60)
+            self.assertEqual(rate_limit_backoff_seconds(config, 1), 1800)
+            self.assertEqual(rate_limit_backoff_seconds(config, 2), 3600)
+            self.assertEqual(rate_limit_backoff_seconds(config, 3), 7200)
+            self.assertEqual(rate_limit_backoff_seconds(config, 4), 7200)
+
 
 class LoggingTests(unittest.TestCase):
     def test_formats_railway_utc_timestamp_as_korean_time(self):
@@ -383,6 +395,67 @@ class LoggingTests(unittest.TestCase):
 
 
 class WatcherIntegrationTests(unittest.TestCase):
+    def test_reports_schedule_rate_limit_for_adaptive_backoff(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = dataclasses.replace(
+                make_config(Path(temporary)), target_end=dt.date(2026, 8, 28)
+            )
+            logger = logging.getLogger(f"watcher-rate-limit-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger, dry_run=True)
+
+            attempted_dates = []
+
+            def fail_with_rate_limit(show_date):
+                attempted_dates.append(show_date)
+                raise FetchError("CGV 응답 오류: HTTP 429")
+
+            watcher.cgv.fetch_date = fail_with_rate_limit
+            result = watcher.run_cycle()
+
+            self.assertEqual(result.failed_dates, 1)
+            self.assertEqual(result.rate_limited_requests, 1)
+            self.assertEqual(result.schedule_skipped_dates, 2)
+            self.assertEqual(attempted_dates, [dt.date(2026, 8, 26)])
+
+    def test_stops_remaining_seat_requests_after_first_rate_limit(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = make_config(Path(temporary))
+            logger = logging.getLogger(f"watcher-seat-rate-limit-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger, dry_run=True)
+            watcher.cgv.fetch_date = lambda _date: {
+                "data": [
+                    {
+                        "scnsNm": "IMAX관",
+                        "scnYmd": "20260826",
+                        "scnsrtTm": start_time,
+                        "scnsNo": "13",
+                        "scnSseq": sequence,
+                        "frSeatCnt": 2,
+                        "stcnt": 200,
+                    }
+                    for start_time, sequence in (
+                        ("1000", "1"),
+                        ("1400", "2"),
+                        ("1800", "3"),
+                    )
+                ]
+            }
+            attempted_sessions = []
+
+            def fail_first_seat_request(session):
+                attempted_sessions.append(session.start_time)
+                raise FetchError("CGV 응답 오류: HTTP 429")
+
+            watcher.cgv.fetch_seat_snapshot = fail_first_seat_request
+            result = watcher.run_cycle()
+
+            self.assertEqual(attempted_sessions, ["10:00"])
+            self.assertEqual(result.rate_limited_requests, 1)
+            self.assertEqual(result.seat_detail_errors, 1)
+            self.assertEqual(result.seat_detail_skipped, 2)
+
     def test_start_and_stop_commands_persist_subscribers(self):
         with tempfile.TemporaryDirectory() as temporary:
             config = dataclasses.replace(
@@ -435,6 +508,45 @@ class WatcherIntegrationTests(unittest.TestCase):
             reloaded.load()
             self.assertFalse(reloaded.is_subscribed("111222"))
             self.assertTrue(reloaded.is_subscribed(config.telegram_chat_id))
+
+    def test_desc_command_explains_bot_and_usage(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = dataclasses.replace(
+                make_config(Path(temporary)), subscriptions_enabled=True
+            )
+            logger = logging.getLogger(f"watcher-desc-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger)
+            replies = []
+            watcher.telegram.get_updates = lambda **_kwargs: [
+                {
+                    "update_id": 20,
+                    "message": {
+                        "text": "/desc@YongsanBot",
+                        "chat": {
+                            "id": 111222,
+                            "type": "private",
+                            "first_name": "구독자",
+                        },
+                    },
+                }
+            ]
+            watcher.telegram.send_message = (
+                lambda text, **kwargs: replies.append((kwargs.get("chat_id"), text))
+            )
+
+            watcher.sync_subscribers()
+
+            self.assertEqual(replies[0][0], "111222")
+            description = replies[0][1]
+            self.assertIn("CGV 용산아이파크몰 IMAX", description)
+            self.assertIn("오디세이 예매 오픈", description)
+            self.assertIn("오늘부터 28일", description)
+            self.assertIn("장애인석만 남은 경우", description)
+            self.assertIn("A열만 남은 경우", description)
+            self.assertIn("/start — 알림 구독", description)
+            self.assertIn("예매 바로가기 링크 열기", description)
+            self.assertIn("/stop — 알림 해지", description)
 
     def test_successful_send_is_persisted_and_not_repeated(self):
         with tempfile.TemporaryDirectory() as temporary:
