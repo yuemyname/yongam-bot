@@ -36,6 +36,7 @@ DEFAULT_SEAT_API_URL = "https://cgv.co.kr/api/v1/booking/searchIfSeatData"
 DEFAULT_BOOKING_URL = "https://cgv.co.kr/cnm/movieBook/movie"
 DEFAULT_SEAT_PAGE_URL = "https://cgv.co.kr/cnm/selectVisitorCnt"
 DEFAULT_SITE_NAME = "용산아이파크몰"
+UNCLASSIFIED_ALERT_MIN_SEATS = 7
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -151,6 +152,7 @@ class Config:
     imax_keywords: tuple[str, ...]
     imax_code_values: tuple[str, ...]
     strict_imax_match: bool
+    subscriptions_enabled: bool
     error_alert_cooldown_seconds: int
     state_file: Path
     log_file: Path
@@ -285,6 +287,10 @@ class Config:
             imax_code_values=code_values,
             strict_imax_match=_parse_bool(
                 value("STRICT_IMAX_MATCH", "true"), name="STRICT_IMAX_MATCH"
+            ),
+            subscriptions_enabled=_parse_bool(
+                value("SUBSCRIPTIONS_ENABLED", "true"),
+                name="SUBSCRIPTIONS_ENABLED",
             ),
             error_alert_cooldown_seconds=_parse_int(
                 value("ERROR_ALERT_COOLDOWN_SECONDS", "21600"),
@@ -617,6 +623,22 @@ class SeatSnapshot:
     available_rows: tuple[str, ...] | None = None
 
     @property
+    def seat_map_complete(self) -> bool:
+        """Whether the detail response can safely classify an alert.
+
+        Counts must agree with the schedule, and row labels are required when
+        at least one general seat remains so A-row-only availability can be
+        excluded without guessing.
+        """
+        return (
+            self.total > 0
+            and self.general is not None
+            and self.accessible is not None
+            and self.mapped_total == self.total
+            and (self.general == 0 or self.available_rows is not None)
+        )
+
+    @property
     def accessible_only(self) -> bool:
         # Suppress only when the seat-map count exactly agrees with the total
         # shown in CGV's schedule.  A partial/changed response must not hide an
@@ -650,6 +672,27 @@ class SeatSnapshot:
     @property
     def should_suppress(self) -> bool:
         return self.suppression_reason is not None
+
+    @property
+    def alertable(self) -> bool:
+        """Whether this snapshot may trigger an alert.
+
+        A complete seat map is preferred.  When CGV does not return enough
+        detail to classify seat types, the schedule total is used only from
+        seven remaining seats upward.
+        """
+        return (
+            self.total > 0
+            and not self.should_suppress
+            and (
+                self.seat_map_complete
+                or self.total >= UNCLASSIFIED_ALERT_MIN_SEATS
+            )
+        )
+
+    @property
+    def uses_unclassified_fallback(self) -> bool:
+        return self.alertable and not self.seat_map_complete
 
 
 def _normalize_seat_row(value: Any) -> str:
@@ -820,11 +863,11 @@ class TelegramClient:
         self.timeout = timeout
         self.ssl_context = ssl.create_default_context()
 
-    def send_message(self, text: str) -> None:
+    def send_message(self, text: str, *, chat_id: str | None = None) -> None:
         endpoint = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
         payload = json.dumps(
             {
-                "chat_id": self.chat_id,
+                "chat_id": chat_id or self.chat_id,
                 "text": text,
                 "disable_web_page_preview": True,
             },
@@ -863,14 +906,65 @@ class TelegramClient:
             description = str(parsed.get("description", "알 수 없는 오류"))[:180]
             raise TelegramError(f"Telegram 전송 실패: {description}")
 
+    def get_updates(self, *, offset: int) -> list[Mapping[str, Any]]:
+        endpoint = f"https://api.telegram.org/bot{self.bot_token}/getUpdates"
+        payload = json.dumps(
+            {
+                "offset": offset,
+                "timeout": 0,
+                "allowed_updates": ["message"],
+            }
+        ).encode("utf-8")
+        request = urllib.request.Request(
+            endpoint,
+            data=payload,
+            method="POST",
+            headers={"Content-Type": "application/json", "User-Agent": APP_NAME},
+        )
+        try:
+            with urllib.request.urlopen(
+                request, timeout=self.timeout, context=self.ssl_context
+            ) as response:
+                body = response.read(2_000_000)
+        except urllib.error.HTTPError as exc:
+            detail = ""
+            try:
+                parsed_error = json.loads(exc.read(100_000).decode("utf-8"))
+                detail = str(parsed_error.get("description", ""))[:180]
+            except Exception:
+                pass
+            suffix = f" - {detail}" if detail else ""
+            raise TelegramError(
+                f"Telegram 구독 명령 조회 오류: HTTP {exc.code}{suffix}"
+            ) from exc
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            reason = str(getattr(exc, "reason", None) or exc)
+            reason = reason.replace(self.bot_token, "[숨김]")
+            raise TelegramError(f"Telegram 구독 명령 연결 실패: {reason[:180]}") from exc
+
+        try:
+            parsed = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise TelegramError("Telegram 구독 명령 응답을 해석할 수 없습니다.") from exc
+        if not parsed.get("ok"):
+            description = str(parsed.get("description", "알 수 없는 오류"))[:180]
+            raise TelegramError(f"Telegram 구독 명령 조회 실패: {description}")
+        updates = parsed.get("result", [])
+        if not isinstance(updates, list):
+            raise TelegramError("Telegram 구독 명령 응답 형식이 올바르지 않습니다.")
+        return [item for item in updates if isinstance(item, Mapping)]
+
 
 class StateStore:
     def __init__(self, path: Path):
         self.path = path
         self.data: dict[str, Any] = {
-            "version": 3,
+            "version": 4,
             "notified": {},
             "seat_counts": {},
+            "subscribers": {},
+            "subscribers_initialized": False,
+            "telegram_update_offset": 0,
             "last_error_fingerprint": "",
             "last_error_notified_at": "",
         }
@@ -888,9 +982,14 @@ class StateStore:
             raise RuntimeError(f"중복 방지 상태 파일 형식이 올바르지 않습니다: {self.path}")
         if not isinstance(loaded.get("seat_counts", {}), dict):
             raise RuntimeError(f"좌석 수 상태 파일 형식이 올바르지 않습니다: {self.path}")
+        if not isinstance(loaded.get("subscribers", {}), dict):
+            raise RuntimeError(f"구독자 상태 파일 형식이 올바르지 않습니다: {self.path}")
         self.data.update(loaded)
-        self.data["version"] = 3
+        self.data["version"] = 4
         self.data.setdefault("seat_counts", {})
+        self.data.setdefault("subscribers", {})
+        self.data.setdefault("subscribers_initialized", False)
+        self.data.setdefault("telegram_update_offset", 0)
 
     def was_notified(self, key: str) -> bool:
         return key in self.data["notified"]
@@ -904,6 +1003,45 @@ class StateStore:
             "remaining_seats": session.remaining_seats,
             "total_seats": session.total_seats,
         }
+
+    @property
+    def subscribers_initialized(self) -> bool:
+        return bool(self.data.get("subscribers_initialized", False))
+
+    def initialize_subscribers(self, initial_chat_id: str) -> None:
+        if initial_chat_id:
+            self.add_subscriber(initial_chat_id, label="초기 관리자")
+        self.data["subscribers_initialized"] = True
+
+    def subscriber_ids(self) -> tuple[str, ...]:
+        return tuple(str(chat_id) for chat_id in self.data["subscribers"])
+
+    def is_subscribed(self, chat_id: str) -> bool:
+        return str(chat_id) in self.data["subscribers"]
+
+    def add_subscriber(
+        self, chat_id: str, *, label: str = "", chat_type: str = ""
+    ) -> bool:
+        key = str(chat_id)
+        if key in self.data["subscribers"]:
+            return False
+        self.data["subscribers"][key] = {
+            "subscribed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            "label": label[:100],
+            "chat_type": chat_type[:30],
+        }
+        return True
+
+    def remove_subscriber(self, chat_id: str) -> bool:
+        return self.data["subscribers"].pop(str(chat_id), None) is not None
+
+    @property
+    def telegram_update_offset(self) -> int:
+        value = self.data.get("telegram_update_offset", 0)
+        return value if isinstance(value, int) and value >= 0 else 0
+
+    def set_telegram_update_offset(self, offset: int) -> None:
+        self.data["telegram_update_offset"] = max(0, int(offset))
 
     def seat_snapshot(self, key: str) -> SeatSnapshot | None:
         raw = self.data["seat_counts"].get(key)
@@ -997,8 +1135,13 @@ def _seat_ratio(session: BookingSession, *, remaining: int | None = None) -> str
     return f"{remaining_text}/{total_text}석"
 
 
-def _alert_session_line(session: BookingSession) -> str:
-    return f"• 상영 시작시간 {session.start_time} — {_seat_ratio(session)}"
+def _alert_session_line(
+    session: BookingSession, *, seat_detail_unclassified: bool = False
+) -> str:
+    line = f"• 상영 시작시간 {session.start_time} — {_seat_ratio(session)}"
+    if seat_detail_unclassified:
+        line += " ⚠️ 좌석 종류 미확인 · 전체 잔여 수 기준"
+    return line
 
 
 def _alert_date_banner(date_text: str) -> str:
@@ -1077,10 +1220,10 @@ def seat_change_message(
 ) -> str:
     lines = [
         "💺 CGV 잔여 좌석 변경",
+        _alert_date_banner(session.date),
         f"영화: {config.movie_label} ({config.movie_no})",
         f"극장: 용산아이파크몰 ({config.site_no})",
         "",
-        _alert_date_banner(session.date),
         f"상영 시작시간: {session.start_time}",
         (
             "잔여좌석/총좌석: "
@@ -1092,30 +1235,45 @@ def seat_change_message(
         lines.append(f"일반 예매 가능: {previous.general}석 → {current.general}석")
     if current.accessible is not None:
         lines.append(f"장애인석: {current.accessible}석 (장애인석만 남으면 알림 제외)")
+    if current.uses_unclassified_fallback:
+        lines.append("⚠️ 좌석 종류 미확인 · 전체 잔여 수 기준 알림")
     lines.extend(["", f"예매 바로가기: {booking_url_for_session(session, config)}"])
     return "\n".join(lines)
 
 
 def message_chunks(
-    sessions: Sequence[BookingSession], config: Config, *, max_chars: int = 3500
+    sessions: Sequence[BookingSession],
+    config: Config,
+    *,
+    unclassified_keys: set[str] | None = None,
+    max_chars: int = 3500,
 ) -> list[tuple[str, list[BookingSession]]]:
-    header = (
-        "🎟️ CGV 예매 오픈 감지\n"
-        f"영화: {config.movie_label} ({config.movie_no})\n"
-        f"극장: 용산아이파크몰 ({config.site_no})\n\n"
-    )
     chunks: list[tuple[str, list[BookingSession]]] = []
+    unclassified_keys = unclassified_keys or set()
     sessions_by_date: dict[str, list[BookingSession]] = {}
     for session in sessions:
         sessions_by_date.setdefault(session.date, []).append(session)
 
     def render(date_sessions: Sequence[BookingSession]) -> str:
         show_date = date_sessions[0].date
-        lines = [_alert_session_line(session) for session in date_sessions]
+        lines = [
+            _alert_session_line(
+                session,
+                seat_detail_unclassified=(
+                    session.notification_key(
+                        site_no=config.site_no, movie_no=config.movie_no
+                    )
+                    in unclassified_keys
+                ),
+            )
+            for session in date_sessions
+        ]
         return (
-            header
+            "🎟️ CGV 예매 오픈 감지\n"
             + _alert_date_banner(show_date)
             + "\n"
+            + f"영화: {config.movie_label} ({config.movie_no})\n"
+            + f"극장: 용산아이파크몰 ({config.site_no})\n\n"
             + "\n".join(lines)
             + _booking_footer(date_sessions, config)
         )
@@ -1142,6 +1300,9 @@ class CycleResult:
     seat_changes: int = 0
     suppressed_accessible_only: int = 0
     suppressed_row_a_only: int = 0
+    suppressed_sold_out: int = 0
+    deferred_seat_details: int = 0
+    unclassified_fallback_alerts: int = 0
     seat_detail_errors: int = 0
 
 
@@ -1164,8 +1325,126 @@ class Watcher:
         )
         self.state = StateStore(config.state_file)
         self.state.load()
+        if not self.state.subscribers_initialized:
+            self.state.initialize_subscribers(config.telegram_chat_id)
+            if not self.dry_run:
+                self.state.save()
+
+    def _broadcast_message(self, text: str) -> tuple[int, int, int]:
+        subscriber_ids = self.state.subscriber_ids()
+        delivered = 0
+        failed = 0
+        for chat_id in subscriber_ids:
+            try:
+                self.telegram.send_message(text, chat_id=chat_id)
+            except TelegramError as exc:
+                failed += 1
+                self.logger.error("구독자 Telegram 전송 실패: %s", exc)
+            else:
+                delivered += 1
+        if not subscriber_ids:
+            self.logger.warning("등록된 Telegram 구독자가 없어 알림을 전송하지 않습니다.")
+        return delivered, failed, len(subscriber_ids)
+
+    def sync_subscribers(self) -> None:
+        """Apply Telegram /start and /stop commands to the persistent list."""
+
+        if self.dry_run or not self.config.subscriptions_enabled:
+            return
+        try:
+            updates = self.telegram.get_updates(
+                offset=self.state.telegram_update_offset
+            )
+        except TelegramError as exc:
+            self.logger.warning("%s", exc)
+            return
+
+        state_changed = False
+        for update in sorted(
+            updates,
+            key=lambda item: _nonnegative_int(item.get("update_id")) or 0,
+        ):
+            update_id = _nonnegative_int(update.get("update_id"))
+            if update_id is not None:
+                next_offset = update_id + 1
+                if next_offset > self.state.telegram_update_offset:
+                    self.state.set_telegram_update_offset(next_offset)
+                    state_changed = True
+
+            message = update.get("message")
+            if not isinstance(message, Mapping):
+                continue
+            chat = message.get("chat")
+            if not isinstance(chat, Mapping) or chat.get("id") is None:
+                continue
+            text = str(message.get("text") or "").strip()
+            if not text.startswith("/"):
+                continue
+
+            chat_id = str(chat["id"])
+            command = text.split(maxsplit=1)[0].lower().split("@", 1)[0]
+            label = str(
+                chat.get("title")
+                or chat.get("username")
+                or chat.get("first_name")
+                or ""
+            )
+            chat_type = str(chat.get("type") or "")
+            reply = ""
+
+            if command in {"/start", "/subscribe"}:
+                added = self.state.add_subscriber(
+                    chat_id, label=label, chat_type=chat_type
+                )
+                state_changed = state_changed or added
+                reply = (
+                    "✅ CGV 용산 IMAX 알림 구독이 완료되었습니다."
+                    if added
+                    else "✅ 이미 CGV 용산 IMAX 알림을 받고 있습니다."
+                )
+                reply += (
+                    "\n\n예매 오픈과 좌석 수 변경을 알려드릴게요."
+                    "\n알림 해지: /stop\n구독 상태: /status"
+                )
+            elif command in {"/stop", "/unsubscribe"}:
+                removed = self.state.remove_subscriber(chat_id)
+                state_changed = state_changed or removed
+                reply = (
+                    "🔕 알림 구독을 해지했습니다. 다시 받으려면 /start를 보내주세요."
+                    if removed
+                    else "현재 알림을 구독하고 있지 않습니다. 구독하려면 /start를 보내주세요."
+                )
+            elif command == "/status":
+                reply = (
+                    "✅ 현재 CGV 용산 IMAX 알림을 구독 중입니다."
+                    if self.state.is_subscribed(chat_id)
+                    else "🔕 현재 구독 중이 아닙니다. 알림을 받으려면 /start를 보내주세요."
+                )
+            elif command == "/help":
+                reply = (
+                    "🎬 CGV 용산 IMAX 알림 봇\n\n"
+                    "/start - 알림 구독\n"
+                    "/stop - 알림 해지\n"
+                    "/status - 구독 상태 확인\n"
+                    "/help - 사용법 보기"
+                )
+            else:
+                reply = "사용 가능한 명령어를 보려면 /help를 보내주세요."
+
+            try:
+                self.telegram.send_message(reply, chat_id=chat_id)
+            except TelegramError as exc:
+                self.logger.warning("Telegram 구독 명령 답장 실패: %s", exc)
+
+        if state_changed:
+            self.state.save()
+            self.logger.info(
+                "Telegram 구독 명령 처리 완료: 현재 구독자 %d명",
+                len(self.state.subscriber_ids()),
+            )
 
     def run_cycle(self) -> CycleResult:
+        self.sync_subscribers()
         dates = self.config.target_dates()
         payloads: dict[dt.date, Any] = {}
         errors: dict[dt.date, str] = {}
@@ -1213,9 +1492,33 @@ class Watcher:
 
         snapshots: dict[str, SeatSnapshot] = {}
         seat_detail_errors: dict[str, str] = {}
-        seat_candidates = [
-            session for session in sessions if session.remaining_seats is not None
-        ]
+        seat_candidates: list[BookingSession] = []
+        for session in sessions:
+            key = session_keys[session]
+            remaining = session.remaining_seats
+            if remaining is None:
+                continue
+            if remaining == 0:
+                snapshots[key] = SeatSnapshot(total=0)
+                continue
+
+            previous = previous_snapshots.get(key)
+            needs_detail = (
+                previous is None
+                or previous.total != remaining
+                or (
+                    key not in previously_notified
+                    and not previous.seat_map_complete
+                )
+            )
+            if needs_detail:
+                seat_candidates.append(session)
+            else:
+                # The schedule total did not change, so the saved complete map
+                # remains sufficient. Avoid requesting every open show each
+                # minute, which can trigger CGV's HTTP 429 rate limit.
+                snapshots[key] = previous
+
         if seat_candidates:
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=min(self.config.max_workers, len(seat_candidates))
@@ -1231,16 +1534,21 @@ class Watcher:
                         snapshots[key] = future.result()
                     except FetchError as exc:
                         seat_detail_errors[key] = str(exc)
-                        snapshots[key] = SeatSnapshot(total=session.remaining_seats or 0)
+                        snapshots[key] = SeatSnapshot(
+                            total=session.remaining_seats or 0
+                        )
                     except Exception as exc:
                         seat_detail_errors[key] = (
                             f"예상하지 못한 좌석 조회 오류: {type(exc).__name__}"
                         )
-                        snapshots[key] = SeatSnapshot(total=session.remaining_seats or 0)
+                        snapshots[key] = SeatSnapshot(
+                            total=session.remaining_seats or 0
+                        )
 
         if seat_detail_errors:
             self.logger.warning(
-                "좌석 상세 조회 오류 %d개: %s (전체 잔여 수 변경 감시는 계속)",
+                "좌석 상세 조회 오류 %d개: %s "
+                "(6석 이하는 보류, 7석 이상은 전체 잔여 수 기준 알림)",
                 len(seat_detail_errors),
                 next(iter(seat_detail_errors.values())),
             )
@@ -1252,19 +1560,47 @@ class Watcher:
                 session_keys[session]
             )
         ]
+        sold_out_new_sessions = [
+            session
+            for session in detected_new_sessions
+            if snapshots.get(session_keys[session]) is not None
+            and snapshots[session_keys[session]].total == 0
+        ]
         suppressed_new_sessions = [
             session
             for session in detected_new_sessions
             if snapshots.get(session_keys[session]) is not None
+            and snapshots[session_keys[session]].total > 0
             and snapshots[session_keys[session]].should_suppress
+        ]
+        deferred_new_sessions = [
+            session
+            for session in detected_new_sessions
+            if session not in sold_out_new_sessions
+            and session not in suppressed_new_sessions
+            and (
+                snapshots.get(session_keys[session]) is None
+                or not snapshots[session_keys[session]].alertable
+            )
         ]
         new_sessions = [
             session
             for session in detected_new_sessions
-            if session not in suppressed_new_sessions
+            if snapshots.get(session_keys[session]) is not None
+            and snapshots[session_keys[session]].alertable
         ]
 
         state_changed = False
+        suppressed_sold_out = len(sold_out_new_sessions)
+        deferred_seat_detail_keys = {
+            session_keys[session] for session in deferred_new_sessions
+        }
+        unclassified_new_keys = {
+            session_keys[session]
+            for session in new_sessions
+            if snapshots[session_keys[session]].uses_unclassified_fallback
+        }
+        unclassified_fallback_alerts = len(unclassified_new_keys)
         suppressed_accessible_only = sum(
             snapshots[session_keys[session]].accessible_only
             for session in suppressed_new_sessions
@@ -1282,17 +1618,30 @@ class Watcher:
                 snapshot.suppression_reason,
             )
 
+        if sold_out_new_sessions:
+            self.logger.info(
+                "알림 제외: 잔여 0석인 신규 회차 %d개",
+                len(sold_out_new_sessions),
+            )
+        if deferred_new_sessions:
+            self.logger.info(
+                "알림 보류: 좌석 종류 판별 실패 후 잔여 6석 이하인 신규 회차 %d개",
+                len(deferred_new_sessions),
+            )
+
         if new_sessions:
             if self.dry_run:
                 self.logger.info("드라이런: 새 회차 %d개(메시지/상태 저장 생략)", len(new_sessions))
                 for session in new_sessions:
                     self.logger.info("드라이런 회차: %s", _session_line(session))
             else:
-                for text, chunk_sessions in message_chunks(new_sessions, self.config):
-                    try:
-                        self.telegram.send_message(text)
-                    except TelegramError as exc:
-                        self.logger.error("%s", exc)
+                for text, chunk_sessions in message_chunks(
+                    new_sessions,
+                    self.config,
+                    unclassified_keys=unclassified_new_keys,
+                ):
+                    delivered, failed, total = self._broadcast_message(text)
+                    if total and not delivered:
                         break
                     for session in chunk_sessions:
                         key = session.notification_key(
@@ -1300,7 +1649,12 @@ class Watcher:
                         )
                         self.state.mark_notified(key, session)
                         state_changed = True
-                    self.logger.info("Telegram 신규 회차 알림 %d개 전송", len(chunk_sessions))
+                    self.logger.info(
+                        "Telegram 신규 회차 알림 %d개 전송: 성공 %d명, 실패 %d명",
+                        len(chunk_sessions),
+                        delivered,
+                        failed,
+                    )
 
         seat_changes = 0
         for session in sessions:
@@ -1315,6 +1669,17 @@ class Watcher:
                     state_changed = True
                 continue
             if not _seat_snapshot_changed(previous, current):
+                continue
+
+            if current.total == 0:
+                suppressed_sold_out += 1
+                self.logger.info(
+                    "좌석 변경 알림 제외: %s 잔여 좌석이 0석입니다.",
+                    _session_line(session),
+                )
+                if not self.dry_run:
+                    self.state.set_seat_snapshot(key, current)
+                    state_changed = True
                 continue
 
             if current.should_suppress:
@@ -1332,6 +1697,14 @@ class Watcher:
                     state_changed = True
                 continue
 
+            if not current.alertable:
+                deferred_seat_detail_keys.add(key)
+                self.logger.info(
+                    "좌석 변경 알림 보류: %s 좌석 종류 판별 실패 후 잔여 6석 이하입니다.",
+                    _session_line(session),
+                )
+                continue
+
             # A session not notified before this cycle receives the booking-open
             # alert above.  Do not send a second seat-change message for the same
             # observation.
@@ -1340,6 +1713,13 @@ class Watcher:
                     self.state.set_seat_snapshot(key, current)
                     state_changed = True
                 continue
+
+            if current.uses_unclassified_fallback:
+                unclassified_fallback_alerts += 1
+                self.logger.info(
+                    "좌석 종류 미확인 알림 허용: %s 잔여 7석 이상입니다.",
+                    _session_line(session),
+                )
 
             seat_changes += 1
             if self.dry_run:
@@ -1350,20 +1730,20 @@ class Watcher:
                     current.total,
                 )
                 continue
-            try:
-                self.telegram.send_message(
-                    seat_change_message(session, previous, current, self.config)
-                )
-            except TelegramError as exc:
-                self.logger.error("%s", exc)
-            else:
+            delivered, failed, total = self._broadcast_message(
+                seat_change_message(session, previous, current, self.config)
+            )
+            if delivered or total == 0:
                 self.state.set_seat_snapshot(key, current)
                 state_changed = True
                 self.logger.info(
-                    "Telegram 좌석 변경 알림 전송: %s (%d석 -> %d석)",
+                    "Telegram 좌석 변경 알림 전송: %s (%d석 -> %d석), "
+                    "성공 %d명, 실패 %d명",
                     _session_line(session),
                     previous.total,
                     current.total,
+                    delivered,
+                    failed,
                 )
 
         if errors:
@@ -1393,11 +1773,8 @@ class Watcher:
                     f"원인: {unique_errors[0]}\n"
                     "감시기는 계속 실행되며 다음 주기에 다시 시도합니다."
                 )
-                try:
-                    self.telegram.send_message(error_text)
-                except TelegramError as exc:
-                    self.logger.error("오류 알림도 전송하지 못했습니다: %s", exc)
-                else:
+                delivered, _failed, total = self._broadcast_message(error_text)
+                if delivered or total == 0:
                     self.state.mark_error_notified(fingerprint)
                     state_changed = True
         elif self.state.clear_error():
@@ -1408,7 +1785,8 @@ class Watcher:
 
         self.logger.info(
             "조회 완료: 성공 %d일, 오류 %d일, IMAX 회차 %d개, 신규 %d개, "
-            "좌석변경 %d개, 장애인석만 남아 제외 %d개, A열만 남아 제외 %d개",
+            "좌석변경 %d개, 장애인석만 남아 제외 %d개, A열만 남아 제외 %d개, "
+            "0석 제외 %d개, 좌석판별 대기 %d개, 미판별 7석 이상 알림 %d개",
             len(payloads),
             len(errors),
             len(sessions),
@@ -1416,6 +1794,9 @@ class Watcher:
             seat_changes,
             suppressed_accessible_only,
             suppressed_row_a_only,
+            suppressed_sold_out,
+            len(deferred_seat_detail_keys),
+            unclassified_fallback_alerts,
         )
         return CycleResult(
             successful_dates=len(payloads),
@@ -1425,16 +1806,37 @@ class Watcher:
             seat_changes=seat_changes,
             suppressed_accessible_only=suppressed_accessible_only,
             suppressed_row_a_only=suppressed_row_a_only,
+            suppressed_sold_out=suppressed_sold_out,
+            deferred_seat_details=len(deferred_seat_detail_keys),
+            unclassified_fallback_alerts=unclassified_fallback_alerts,
             seat_detail_errors=len(seat_detail_errors),
         )
+
+
+class TimezoneFormatter(logging.Formatter):
+    """Render log timestamps in the configured application timezone."""
+
+    def __init__(self, *args: Any, timezone_name: str, **kwargs: Any):
+        super().__init__(*args, **kwargs)
+        self.timezone = ZoneInfo(timezone_name)
+
+    def formatTime(
+        self, record: logging.LogRecord, datefmt: str | None = None
+    ) -> str:
+        local_time = dt.datetime.fromtimestamp(record.created, tz=self.timezone)
+        if datefmt:
+            return local_time.strftime(datefmt)
+        return local_time.isoformat(sep=" ", timespec="milliseconds")
 
 
 def configure_logging(config: Config, *, verbose: bool = False) -> logging.Logger:
     logger = logging.getLogger("cgv_watcher")
     logger.setLevel(logging.DEBUG if verbose else logging.INFO)
     logger.handlers.clear()
-    formatter = logging.Formatter(
-        "%(asctime)s %(levelname)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S"
+    formatter = TimezoneFormatter(
+        "%(asctime)s %(levelname)s %(message)s",
+        datefmt="%Y-%m-%d %H:%M:%S %Z",
+        timezone_name=config.timezone_name,
     )
 
     stream = logging.StreamHandler()

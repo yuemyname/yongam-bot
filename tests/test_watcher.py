@@ -1,4 +1,5 @@
 import datetime as dt
+import dataclasses
 import json
 import logging
 import os
@@ -12,8 +13,10 @@ from watcher import (
     BookingSession,
     CgvClient,
     Config,
+    FetchError,
     SeatSnapshot,
     StateStore,
+    TimezoneFormatter,
     Watcher,
     booking_url_for_session,
     extract_seat_snapshot,
@@ -32,6 +35,7 @@ def make_config(project_dir: Path) -> Config:
                 "TARGET_START_DATE=2026-08-26",
                 "TARGET_END_DATE=2026-08-26",
                 "STRICT_IMAX_MATCH=true",
+                "SUBSCRIPTIONS_ENABLED=false",
             ]
         )
         + "\n",
@@ -140,6 +144,29 @@ class ExtractSessionsTests(unittest.TestCase):
 
 
 class SeatSnapshotTests(unittest.TestCase):
+    def test_alertable_requires_matching_counts_and_complete_row_labels(self):
+        complete = SeatSnapshot(
+            total=2,
+            general=2,
+            accessible=0,
+            mapped_total=2,
+            available_rows=("B",),
+        )
+        missing_rows = dataclasses.replace(complete, available_rows=None)
+        count_mismatch = dataclasses.replace(complete, mapped_total=1)
+        unclassified_six = SeatSnapshot(total=6)
+        unclassified_seven = SeatSnapshot(total=7)
+        sold_out = SeatSnapshot(total=0)
+
+        self.assertTrue(complete.seat_map_complete)
+        self.assertTrue(complete.alertable)
+        self.assertFalse(missing_rows.alertable)
+        self.assertFalse(count_mismatch.alertable)
+        self.assertFalse(unclassified_six.alertable)
+        self.assertTrue(unclassified_seven.alertable)
+        self.assertTrue(unclassified_seven.uses_unclassified_fallback)
+        self.assertFalse(sold_out.alertable)
+
     def test_counts_available_general_and_accessible_seats(self):
         payload = {
             "data": {
@@ -264,7 +291,7 @@ class StateStoreTests(unittest.TestCase):
 
             reloaded = StateStore(state_path)
             reloaded.load()
-            self.assertEqual(reloaded.data["version"], 3)
+            self.assertEqual(reloaded.data["version"], 4)
             self.assertEqual(reloaded.seat_snapshot("session").general, 3)
             self.assertEqual(
                 reloaded.seat_snapshot("session").available_rows, ("A", "B")
@@ -329,7 +356,86 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(config.log_file, volume_dir.resolve() / "watcher.log")
 
 
+class LoggingTests(unittest.TestCase):
+    def test_formats_railway_utc_timestamp_as_korean_time(self):
+        formatter = TimezoneFormatter(
+            "%(asctime)s %(levelname)s %(message)s",
+            datefmt="%Y-%m-%d %H:%M:%S %Z",
+            timezone_name="Asia/Seoul",
+        )
+        record = logging.LogRecord(
+            name="test",
+            level=logging.INFO,
+            pathname=__file__,
+            lineno=1,
+            msg="조회 완료",
+            args=(),
+            exc_info=None,
+        )
+        record.created = dt.datetime(
+            2026, 8, 12, 15, 54, 36, tzinfo=dt.timezone.utc
+        ).timestamp()
+
+        self.assertEqual(
+            formatter.format(record),
+            "2026-08-13 00:54:36 KST INFO 조회 완료",
+        )
+
+
 class WatcherIntegrationTests(unittest.TestCase):
+    def test_start_and_stop_commands_persist_subscribers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = dataclasses.replace(
+                make_config(Path(temporary)), subscriptions_enabled=True
+            )
+            logger = logging.getLogger(f"watcher-subscriptions-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger)
+            replies = []
+            batches = [
+                [
+                    {
+                        "update_id": 10,
+                        "message": {
+                            "text": "/start@YongsanBot",
+                            "chat": {
+                                "id": 111222,
+                                "type": "private",
+                                "first_name": "구독자",
+                            },
+                        },
+                    }
+                ],
+                [
+                    {
+                        "update_id": 11,
+                        "message": {
+                            "text": "/stop",
+                            "chat": {"id": 111222, "type": "private"},
+                        },
+                    }
+                ],
+            ]
+            watcher.telegram.get_updates = lambda **_kwargs: batches.pop(0)
+            watcher.telegram.send_message = (
+                lambda text, **kwargs: replies.append((kwargs.get("chat_id"), text))
+            )
+
+            watcher.sync_subscribers()
+            self.assertTrue(watcher.state.is_subscribed("111222"))
+            self.assertIn("구독이 완료", replies[-1][1])
+            self.assertEqual(watcher.state.telegram_update_offset, 11)
+
+            watcher.sync_subscribers()
+            self.assertFalse(watcher.state.is_subscribed("111222"))
+            self.assertIn("구독을 해지", replies[-1][1])
+            self.assertEqual(watcher.state.telegram_update_offset, 12)
+
+            reloaded = StateStore(config.state_file)
+            reloaded.load()
+            self.assertFalse(reloaded.is_subscribed("111222"))
+            self.assertTrue(reloaded.is_subscribed(config.telegram_chat_id))
+
     def test_successful_send_is_persisted_and_not_repeated(self):
         with tempfile.TemporaryDirectory() as temporary:
             project_dir = Path(temporary)
@@ -348,8 +454,17 @@ class WatcherIntegrationTests(unittest.TestCase):
                     }
                 ]
             }
+            watcher.cgv.fetch_seat_snapshot = lambda session: SeatSnapshot(
+                total=session.remaining_seats,
+                general=session.remaining_seats,
+                accessible=0,
+                mapped_total=session.remaining_seats,
+                available_rows=("B",),
+            )
             sent_messages = []
-            watcher.telegram.send_message = sent_messages.append
+            watcher.telegram.send_message = (
+                lambda text, **_kwargs: sent_messages.append(text)
+            )
 
             first = watcher.run_cycle()
             second = watcher.run_cycle()
@@ -362,6 +477,14 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertIn(
                 "상영 시작시간 14:30 — 100/624석",
                 sent_messages[0],
+            )
+            self.assertLess(
+                sent_messages[0].index("📅 상영일"),
+                sent_messages[0].index("영화: 오디세이"),
+            )
+            self.assertLess(
+                sent_messages[0].index("영화: 오디세이"),
+                sent_messages[0].index("극장: 용산아이파크몰"),
             )
             self.assertNotIn("잔여좌석/총좌석:", sent_messages[0])
             self.assertTrue(config.state_file.exists())
@@ -392,9 +515,12 @@ class WatcherIntegrationTests(unittest.TestCase):
                 general=session.remaining_seats - 2,
                 accessible=2,
                 mapped_total=session.remaining_seats,
+                available_rows=("B",),
             )
             sent_messages = []
-            watcher.telegram.send_message = sent_messages.append
+            watcher.telegram.send_message = (
+                lambda text, **_kwargs: sent_messages.append(text)
+            )
 
             first = watcher.run_cycle()
             remaining["count"] = 9
@@ -409,6 +535,14 @@ class WatcherIntegrationTests(unittest.TestCase):
                 "잔여좌석/총좌석: 9/200석 (이전 10/200석)", sent_messages[1]
             )
             self.assertIn("📅 상영일: 2026-08-26 (수)", sent_messages[1])
+            self.assertLess(
+                sent_messages[1].index("📅 상영일"),
+                sent_messages[1].index("영화: 오디세이"),
+            )
+            self.assertLess(
+                sent_messages[1].index("영화: 오디세이"),
+                sent_messages[1].index("극장: 용산아이파크몰"),
+            )
 
     def test_suppresses_change_when_only_accessible_seats_remain(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -436,9 +570,12 @@ class WatcherIntegrationTests(unittest.TestCase):
                 general=availability["general"],
                 accessible=availability["accessible"],
                 mapped_total=availability["general"] + availability["accessible"],
+                available_rows=("B",),
             )
             sent_messages = []
-            watcher.telegram.send_message = sent_messages.append
+            watcher.telegram.send_message = (
+                lambda text, **_kwargs: sent_messages.append(text)
+            )
 
             watcher.run_cycle()
             availability.update(total=2, general=0, accessible=2)
@@ -476,13 +613,206 @@ class WatcherIntegrationTests(unittest.TestCase):
                 available_rows=("A",),
             )
             sent_messages = []
-            watcher.telegram.send_message = sent_messages.append
+            watcher.telegram.send_message = (
+                lambda text, **_kwargs: sent_messages.append(text)
+            )
 
             result = watcher.run_cycle()
 
             self.assertEqual(sent_messages, [])
             self.assertEqual(result.new_sessions, 0)
             self.assertEqual(result.suppressed_row_a_only, 1)
+
+    def test_defers_new_alert_after_seat_detail_error_then_retries(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = make_config(Path(temporary))
+            logger = logging.getLogger(f"watcher-deferred-detail-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger)
+            watcher.cgv.fetch_date = lambda _date: {
+                "data": [
+                    {
+                        "scnsNm": "IMAX관",
+                        "scnYmd": "20260826",
+                        "scnsrtTm": "1430",
+                        "scnsNo": "13",
+                        "scnSseq": "4",
+                        "frSeatCnt": 2,
+                        "stcnt": 200,
+                    }
+                ]
+            }
+            detail_available = {"value": False}
+
+            def fetch_seat_snapshot(_session):
+                if not detail_available["value"]:
+                    raise FetchError("CGV 응답 오류: HTTP 429")
+                return SeatSnapshot(
+                    total=2,
+                    general=2,
+                    accessible=0,
+                    mapped_total=2,
+                    available_rows=("B",),
+                )
+
+            watcher.cgv.fetch_seat_snapshot = fetch_seat_snapshot
+            sent_messages = []
+            watcher.telegram.send_message = (
+                lambda text, **_kwargs: sent_messages.append(text)
+            )
+
+            first = watcher.run_cycle()
+            session = BookingSession(date="2026-08-26", start_time="14:30")
+            key = session.notification_key(site_no="0013", movie_no="30001323")
+            self.assertEqual(first.new_sessions, 0)
+            self.assertEqual(first.deferred_seat_details, 1)
+            self.assertEqual(first.seat_detail_errors, 1)
+            self.assertFalse(watcher.state.was_notified(key))
+            self.assertEqual(sent_messages, [])
+
+            detail_available["value"] = True
+            second = watcher.run_cycle()
+
+            self.assertEqual(second.new_sessions, 1)
+            self.assertEqual(second.deferred_seat_details, 0)
+            self.assertEqual(len(sent_messages), 1)
+            self.assertTrue(watcher.state.was_notified(key))
+
+    def test_alerts_new_session_with_seven_seats_after_detail_error(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = make_config(Path(temporary))
+            logger = logging.getLogger(f"watcher-fallback-new-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger)
+            watcher.cgv.fetch_date = lambda _date: {
+                "data": [
+                    {
+                        "scnsNm": "IMAX관",
+                        "scnYmd": "20260826",
+                        "scnsrtTm": "1430",
+                        "scnsNo": "13",
+                        "scnSseq": "4",
+                        "frSeatCnt": 7,
+                        "stcnt": 200,
+                    }
+                ]
+            }
+
+            def fail_seat_detail(_session):
+                raise FetchError("CGV 응답 오류: HTTP 429")
+
+            watcher.cgv.fetch_seat_snapshot = fail_seat_detail
+            sent_messages = []
+            watcher.telegram.send_message = (
+                lambda text, **_kwargs: sent_messages.append(text)
+            )
+
+            result = watcher.run_cycle()
+            session = BookingSession(date="2026-08-26", start_time="14:30")
+            key = session.notification_key(site_no="0013", movie_no="30001323")
+
+            self.assertEqual(result.new_sessions, 1)
+            self.assertEqual(result.deferred_seat_details, 0)
+            self.assertEqual(result.seat_detail_errors, 1)
+            self.assertEqual(result.unclassified_fallback_alerts, 1)
+            self.assertEqual(len(sent_messages), 1)
+            self.assertIn("7/200석", sent_messages[0])
+            self.assertIn("좌석 종류 미확인", sent_messages[0])
+            self.assertTrue(watcher.state.was_notified(key))
+
+    def test_alerts_seat_change_with_seven_seats_after_detail_error(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = make_config(Path(temporary))
+            logger = logging.getLogger(f"watcher-fallback-change-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger)
+            remaining = {"count": 8}
+            watcher.cgv.fetch_date = lambda _date: {
+                "data": [
+                    {
+                        "scnsNm": "IMAX관",
+                        "scnYmd": "20260826",
+                        "scnsrtTm": "1430",
+                        "scnsNo": "13",
+                        "scnSseq": "4",
+                        "frSeatCnt": remaining["count"],
+                        "stcnt": 200,
+                    }
+                ]
+            }
+
+            def fetch_seat_snapshot(session):
+                if session.remaining_seats == 7:
+                    raise FetchError("CGV 응답 오류: HTTP 429")
+                return SeatSnapshot(
+                    total=8,
+                    general=8,
+                    accessible=0,
+                    mapped_total=8,
+                    available_rows=("B",),
+                )
+
+            watcher.cgv.fetch_seat_snapshot = fetch_seat_snapshot
+            sent_messages = []
+            watcher.telegram.send_message = (
+                lambda text, **_kwargs: sent_messages.append(text)
+            )
+
+            first = watcher.run_cycle()
+            remaining["count"] = 7
+            second = watcher.run_cycle()
+
+            self.assertEqual(first.new_sessions, 1)
+            self.assertEqual(second.seat_changes, 1)
+            self.assertEqual(second.deferred_seat_details, 0)
+            self.assertEqual(second.seat_detail_errors, 1)
+            self.assertEqual(second.unclassified_fallback_alerts, 1)
+            self.assertEqual(len(sent_messages), 2)
+            self.assertIn("7/200석 (이전 8/200석)", sent_messages[1])
+            self.assertIn("좌석 종류 미확인", sent_messages[1])
+
+    def test_suppresses_change_to_zero_remaining_seats(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = make_config(Path(temporary))
+            logger = logging.getLogger(f"watcher-sold-out-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger)
+            remaining = {"count": 1}
+            watcher.cgv.fetch_date = lambda _date: {
+                "data": [
+                    {
+                        "scnsNm": "IMAX관",
+                        "scnYmd": "20260826",
+                        "scnsrtTm": "1430",
+                        "scnsNo": "13",
+                        "scnSseq": "4",
+                        "frSeatCnt": remaining["count"],
+                        "stcnt": 200,
+                    }
+                ]
+            }
+            watcher.cgv.fetch_seat_snapshot = lambda _session: SeatSnapshot(
+                total=1,
+                general=1,
+                accessible=0,
+                mapped_total=1,
+                available_rows=("B",),
+            )
+            sent_messages = []
+            watcher.telegram.send_message = (
+                lambda text, **_kwargs: sent_messages.append(text)
+            )
+
+            first = watcher.run_cycle()
+            remaining["count"] = 0
+            second = watcher.run_cycle()
+            third = watcher.run_cycle()
+
+            self.assertEqual(first.new_sessions, 1)
+            self.assertEqual(second.seat_changes, 0)
+            self.assertEqual(second.suppressed_sold_out, 1)
+            self.assertEqual(third.seat_changes, 0)
+            self.assertEqual(len(sent_messages), 1)
 
 
 class CgvClientTests(unittest.TestCase):
