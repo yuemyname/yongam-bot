@@ -12,7 +12,15 @@
 start - 알림 구독
 stop - 알림 해지
 status - 구독 상태 확인
+mode - 알림 종류 확인·변경
+mode_all - 신규 오픈 + 잔여 좌석 받기
+mode_open - 신규 오픈만 받기
+mode_seats - 잔여 좌석만 받기
+seat - 좌석 알림 범위 확인·변경
+seat_all - 좌석 종류 미확인 알림도 받기
+seat_verified - 일반 좌석 확인된 알림만 받기
 desc - 봇 설명과 사용 방법
+coffee - 개발자에게 커피 후원
 help - 사용법 보기
 ```
 
@@ -67,7 +75,8 @@ Mac이 잠자기 상태이거나 덮개가 닫혀 있으면 감시가 중단될 
 | 이름 | 기본값 | 설명 |
 |---|---:|---|
 | `SUBSCRIPTIONS_ENABLED` | `true` | `/start`, `/stop` 자동 구독 기능 |
-| `POLL_INTERVAL_SECONDS` | `60` | CGV 조회 및 Telegram 명령 확인 주기 |
+| `POLL_INTERVAL_SECONDS` | `60` | CGV 전체 조회 주기 |
+| `TELEGRAM_COMMAND_POLL_SECONDS` | `2` | CGV 조회 중·대기 중 Telegram 명령 확인 주기 |
 | `CGV_REQUEST_SPACING_SECONDS` | `2` | 연속 CGV 요청 사이의 최소 간격 |
 | `RATE_LIMIT_BACKOFF_INITIAL_SECONDS` | `1800` | HTTP 429 발생 후 첫 대기 시간(30분) |
 | `RATE_LIMIT_BACKOFF_MAX_SECONDS` | `7200` | 연속 HTTP 429 시 최대 대기 시간(120분) |
@@ -75,6 +84,47 @@ Mac이 잠자기 상태이거나 덮개가 닫혀 있으면 감시가 중단될 
 | `TARGET_WINDOW_DAYS` | `28` | 오늘을 포함해 감시할 날짜 수 |
 | `APP_TIMEZONE` | `Asia/Seoul` | 날짜 계산 기준 시간대 |
 | `STRICT_IMAX_MATCH` | `true` | IMAX 이름 또는 코드가 있는 회차만 감지 |
+| `BOOKING_CLOSE_MARGIN_MINUTES` | `0` | 상영 시작 몇 분 전부터 예매 마감으로 볼지 |
+| `SCAN_MODE` | `full` | 조회 범위 결정 방식 (`full` 또는 `cursor`) |
+| `CURSOR_PROBE_DAYS` | `3` | `cursor` 모드에서 프론티어 뒤로 더 볼 일수 |
+| `CURSOR_EXPANSION_DAYS` | `21` | 신규 오픈 감지 시 한 번에 확장 조회할 일수 |
+| `FULL_SCAN_EVERY_CYCLES` | `10` | `cursor` 모드에서도 전체를 조회하는 주기 |
+
+## 조회 범위 — full과 cursor
+
+`SCAN_MODE=full`(기본)은 매 주기 감시 기간 28일을 모두 조회합니다. `CGV_REQUEST_SPACING_SECONDS=2` 때문에 한 주기에 최소 약 56초가 걸리고, 좌석 상세 조회가 붙으면 `POLL_INTERVAL_SECONDS`를 넘겨 사실상 쉬는 시간 없이 돌아갑니다.
+
+`SCAN_MODE=cursor`는 조회 범위를 좁힙니다. 상태 파일에 **프론티어** — IMAX 회차가 관측된 가장 늦은 상영일 — 를 저장하고, 매 주기 다음만 조회합니다.
+
+```
+[오늘 .. 프론티어]        이미 열린 구간 (잔여 좌석 변화 추적용)
+[프론티어+1 .. +3]        커서 (신규 오픈 감지용)
+```
+
+커서 구간에서 회차가 잡히면 같은 주기 안에서 `프론티어 + CURSOR_EXPANSION_DAYS`까지 확장 조회해 새로 열린 범위의 끝을 한 번에 찾습니다.
+
+예매가 13일 앞까지 열려 있을 때 주기당 요청은 28건에서 **17건**으로 줄어듭니다. 절감폭은 예매가 얼마나 앞까지 열려 있는지에 비례해 달라집니다.
+
+**누락 방지 장치**
+
+- `FULL_SCAN_EVERY_CYCLES` 주기마다 한 번은 전체를 조회합니다. 커서가 놓친 것이 있어도 최대 그 주기 안에 잡힙니다
+- 상태 파일에 프론티어가 없으면(최초 실행, 볼륨 초기화) 전체를 조회합니다
+- 프론티어는 **전진만** 합니다. HTTP 429로 조회가 중간에 끊겨도 프론티어가 뒤로 밀리지 않습니다
+
+**알려진 한계**
+
+프론티어와 다음 오픈 날짜 사이에 `CURSOR_PROBE_DAYS`보다 큰 공백이 있으면 커서가 넘지 못하고, 다음 전체 조회 때까지 감지가 늦어집니다. 기본값 기준 최대 10주기입니다. `CURSOR_PROBE_DAYS`를 늘리면 줄어들지만 그만큼 요청이 늘어납니다.
+
+**전환 방법**
+
+매 주기 로그에 조회 범위가 남습니다.
+
+```text
+조회 범위: 전체 모드, 28일 요청 (2026-08-13~2026-09-09)
+조회 범위: 커서 모드, 17일 요청 (2026-08-13~2026-08-29)
+```
+
+`full`로 운영하며 로그를 확인한 뒤, Railway 환경변수에 `SCAN_MODE=cursor`를 넣어 전환하세요. 문제가 생기면 다시 `full`로 되돌리면 즉시 원래 동작으로 돌아갑니다.
 
 ## 개발 및 테스트
 

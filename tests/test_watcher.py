@@ -5,11 +5,23 @@ import logging
 import os
 from pathlib import Path
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 import urllib.parse
+from zoneinfo import ZoneInfo
 
 from watcher import (
+    ALERT_MODE_ALL,
+    ALERT_MODE_OPEN_ONLY,
+    ALERT_MODE_SEATS_ONLY,
+    ALERT_OPEN,
+    ALERT_SEATS,
+    ALERT_SEATS_UNCLASSIFIED,
+    ALERT_SYSTEM,
+    SCAN_MODE_CURSOR,
+    SCAN_MODE_FULL,
+    STATE_VERSION,
     BookingSession,
     CgvClient,
     Config,
@@ -22,7 +34,15 @@ from watcher import (
     extract_seat_snapshot,
     extract_sessions,
     rate_limit_backoff_seconds,
+    run_command_loop,
 )
+
+
+def _kst(day: dt.date, hour: int = 9, minute: int = 0) -> dt.datetime:
+    """A fixed local timestamp so time-based suppression is deterministic."""
+    return dt.datetime(
+        day.year, day.month, day.day, hour, minute, tzinfo=ZoneInfo("Asia/Seoul")
+    )
 
 
 def make_config(project_dir: Path) -> Config:
@@ -293,11 +313,255 @@ class StateStoreTests(unittest.TestCase):
 
             reloaded = StateStore(state_path)
             reloaded.load()
-            self.assertEqual(reloaded.data["version"], 4)
+            self.assertEqual(reloaded.data["version"], STATE_VERSION)
             self.assertEqual(reloaded.seat_snapshot("session").general, 3)
             self.assertEqual(
                 reloaded.seat_snapshot("session").available_rows, ("A", "B")
             )
+
+
+class StatePruningTests(unittest.TestCase):
+    @staticmethod
+    def _key(date_text: str, start_time: str = "14:30") -> str:
+        return f"0013:30001323:{date_text}:{start_time}"
+
+    def test_removes_past_shows_but_keeps_today_and_yesterday(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = StateStore(Path(temporary) / "notified.json")
+            today = dt.date(2026, 8, 13)
+            for offset in (-5, -2, -1, 0, 3):
+                key = self._key((today + dt.timedelta(days=offset)).isoformat())
+                store.data["notified"][key] = {"date": None}
+                store.set_seat_snapshot(key, SeatSnapshot(total=4))
+
+            removed = store.prune_expired(today)
+
+            # -5 and -2 fall before the one-day retention margin; both buckets.
+            self.assertEqual(removed, 4)
+            surviving = {
+                key.split(":")[2] for key in store.data["notified"]
+            }
+            self.assertEqual(
+                surviving,
+                {"2026-08-12", "2026-08-13", "2026-08-16"},
+            )
+            self.assertEqual(len(store.data["seat_counts"]), 3)
+
+    def test_keeps_records_whose_date_cannot_be_parsed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = StateStore(Path(temporary) / "notified.json")
+            store.data["notified"]["legacy-key-without-date"] = {}
+            store.data["notified"]["0013:30001323:not-a-date:14:30"] = {}
+
+            self.assertEqual(store.prune_expired(dt.date(2026, 8, 13)), 0)
+            self.assertEqual(len(store.data["notified"]), 2)
+
+    def test_prefers_the_stored_date_field_over_the_key(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = StateStore(Path(temporary) / "notified.json")
+            # Key says a future date, the record says the show already played.
+            store.data["notified"][self._key("2026-12-01")] = {"date": "2026-01-01"}
+
+            self.assertEqual(store.prune_expired(dt.date(2026, 8, 13)), 1)
+            self.assertEqual(store.data["notified"], {})
+
+
+class AlertModeStateTests(unittest.TestCase):
+    def test_defaults_to_all_and_persists_across_reload(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "notified.json"
+            store = StateStore(path)
+            store.add_subscriber("111", label="구독자", chat_type="private")
+
+            self.assertEqual(store.alert_mode("111"), ALERT_MODE_ALL)
+            self.assertTrue(store.set_alert_mode("111", ALERT_MODE_SEATS_ONLY))
+            self.assertFalse(store.set_alert_mode("111", ALERT_MODE_SEATS_ONLY))
+            store.save()
+
+            reloaded = StateStore(path)
+            reloaded.load()
+            self.assertEqual(reloaded.alert_mode("111"), ALERT_MODE_SEATS_ONLY)
+
+    def test_subscriber_stored_before_the_feature_falls_back_to_all(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = StateStore(Path(temporary) / "notified.json")
+            store.data["subscribers"]["999"] = {"subscribed_at": "2026-01-01T00:00:00"}
+
+            self.assertEqual(store.alert_mode("999"), ALERT_MODE_ALL)
+            self.assertIn("999", store.subscriber_ids_for(ALERT_OPEN))
+            self.assertIn("999", store.subscriber_ids_for(ALERT_SEATS))
+
+    def test_routes_each_category_to_the_opted_in_subscribers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = StateStore(Path(temporary) / "notified.json")
+            for chat_id, mode in (
+                ("1", ALERT_MODE_ALL),
+                ("2", ALERT_MODE_OPEN_ONLY),
+                ("3", ALERT_MODE_SEATS_ONLY),
+            ):
+                store.add_subscriber(chat_id)
+                store.set_alert_mode(chat_id, mode)
+
+            self.assertEqual(store.subscriber_ids_for(ALERT_OPEN), ("1", "2"))
+            self.assertEqual(store.subscriber_ids_for(ALERT_SEATS), ("1", "3"))
+            self.assertEqual(store.subscriber_ids_for(ALERT_SYSTEM), ("1", "2", "3"))
+
+    def test_unclassified_seat_alerts_skip_verified_only_subscribers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = StateStore(Path(temporary) / "notified.json")
+            for chat_id in ("1", "2", "3"):
+                store.add_subscriber(chat_id)
+            store.set_alert_mode("3", ALERT_MODE_OPEN_ONLY)
+            self.assertTrue(store.set_verified_seats_only("2", True))
+
+            # Classified seat alerts still reach both seat subscribers.
+            self.assertEqual(store.subscriber_ids_for(ALERT_SEATS), ("1", "2"))
+            # Unclassified ones skip the subscriber who asked for verified only.
+            self.assertEqual(
+                store.subscriber_ids_for(ALERT_SEATS_UNCLASSIFIED), ("1",)
+            )
+            # The open-only subscriber is never in either seat audience.
+            self.assertNotIn("3", store.subscriber_ids_for(ALERT_SEATS))
+
+    def test_verified_seats_preference_defaults_off_and_persists(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "notified.json"
+            store = StateStore(path)
+            store.add_subscriber("111")
+
+            self.assertFalse(store.verified_seats_only("111"))
+            self.assertTrue(store.set_verified_seats_only("111", True))
+            self.assertFalse(store.set_verified_seats_only("111", True))
+            store.save()
+
+            reloaded = StateStore(path)
+            reloaded.load()
+            self.assertTrue(reloaded.verified_seats_only("111"))
+            self.assertTrue(reloaded.set_verified_seats_only("111", False))
+
+    def test_subscriber_stored_before_the_feature_accepts_unclassified(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = StateStore(Path(temporary) / "notified.json")
+            store.data["subscribers"]["999"] = {"subscribed_at": "2026-01-01T00:00:00"}
+
+            self.assertFalse(store.verified_seats_only("999"))
+            self.assertIn("999", store.subscriber_ids_for(ALERT_SEATS_UNCLASSIFIED))
+
+    def test_rejects_an_unknown_mode(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            store = StateStore(Path(temporary) / "notified.json")
+            store.add_subscriber("1")
+            with self.assertRaises(ValueError):
+                store.set_alert_mode("1", "nope")
+
+
+class ScanPlanTests(unittest.TestCase):
+    TODAY = dt.date(2026, 8, 13)
+
+    def _watcher(self, temporary, **overrides):
+        settings = {
+            "dynamic_date_window": True,
+            "target_window_days": 28,
+            "scan_mode": SCAN_MODE_CURSOR,
+            **overrides,
+        }
+        config = dataclasses.replace(make_config(Path(temporary)), **settings)
+        logger = logging.getLogger(f"scan-plan-{id(self)}")
+        logger.handlers = [logging.NullHandler()]
+        return Watcher(config, logger=logger)
+
+    def test_full_mode_always_requests_the_whole_window(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary, scan_mode=SCAN_MODE_FULL)
+            watcher.state.advance_frontier(dt.date(2026, 8, 20))
+
+            plan = watcher._plan_scan(self.TODAY)
+
+            self.assertTrue(plan.full_scan)
+            self.assertEqual(len(plan.dates), 28)
+
+    def test_cursor_mode_sweeps_the_window_when_no_frontier_is_known(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary)
+
+            plan = watcher._plan_scan(self.TODAY)
+
+            self.assertTrue(plan.full_scan)
+            self.assertEqual(len(plan.dates), 28)
+
+    def test_cursor_mode_requests_open_range_plus_probe(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary)
+            watcher.state.advance_frontier(dt.date(2026, 8, 20))
+            watcher._cycle_index = 1
+
+            plan = watcher._plan_scan(self.TODAY)
+
+            self.assertFalse(plan.full_scan)
+            self.assertEqual(plan.open_end, dt.date(2026, 8, 20))
+            # 08-13..08-20 open, then a three-day probe through 08-23.
+            self.assertEqual(plan.dates[0], self.TODAY)
+            self.assertEqual(plan.dates[-1], dt.date(2026, 8, 23))
+            self.assertEqual(len(plan.dates), 11)
+
+    def test_probe_stays_anchored_to_today_when_the_frontier_has_passed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary)
+            watcher.state.advance_frontier(dt.date(2026, 1, 1))
+            watcher._cycle_index = 1
+
+            plan = watcher._plan_scan(self.TODAY)
+
+            self.assertFalse(plan.full_scan)
+            self.assertEqual(plan.open_end, self.TODAY - dt.timedelta(days=1))
+            self.assertEqual(plan.dates[0], self.TODAY)
+            self.assertEqual(plan.dates[-1], dt.date(2026, 8, 15))
+
+    def test_probe_is_clamped_to_the_window_end(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary)
+            watcher.state.advance_frontier(dt.date(2026, 9, 9))
+            watcher._cycle_index = 1
+
+            plan = watcher._plan_scan(self.TODAY)
+
+            self.assertEqual(plan.dates[-1], dt.date(2026, 9, 9))
+            self.assertEqual(len(plan.dates), 28)
+
+    def test_a_full_scan_runs_every_configured_number_of_cycles(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary, full_scan_every_cycles=10)
+            watcher.state.advance_frontier(dt.date(2026, 8, 20))
+
+            full_scan_cycles = []
+            for index in range(21):
+                watcher._cycle_index = index
+                if watcher._plan_scan(self.TODAY).full_scan:
+                    full_scan_cycles.append(index)
+
+            self.assertEqual(full_scan_cycles, [0, 10, 20])
+
+    def test_expansion_covers_the_rest_of_the_configured_reach(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary, cursor_expansion_days=21)
+            watcher.state.advance_frontier(dt.date(2026, 8, 20))
+            watcher._cycle_index = 1
+
+            expansion = watcher._expansion_dates(watcher._plan_scan(self.TODAY))
+
+            # Probe ended at 08-23; expansion continues to 08-20 + 21 days.
+            self.assertEqual(expansion[0], dt.date(2026, 8, 24))
+            self.assertEqual(expansion[-1], dt.date(2026, 9, 9))
+
+    def test_frontier_only_moves_forward(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary)
+
+            self.assertTrue(watcher.state.advance_frontier(dt.date(2026, 8, 20)))
+            self.assertFalse(watcher.state.advance_frontier(dt.date(2026, 8, 15)))
+            self.assertFalse(watcher.state.advance_frontier(dt.date(2026, 8, 20)))
+            self.assertTrue(watcher.state.advance_frontier(dt.date(2026, 8, 21)))
+            self.assertEqual(watcher.state.frontier_date, dt.date(2026, 8, 21))
 
 
 class ConfigTests(unittest.TestCase):
@@ -395,6 +659,15 @@ class LoggingTests(unittest.TestCase):
 
 
 class WatcherIntegrationTests(unittest.TestCase):
+    def setUp(self):
+        # Alert suppression now depends on the wall clock, so pin it well
+        # before every show time these tests use.
+        patcher = patch.object(
+            Config, "local_now", return_value=_kst(dt.date(2026, 8, 13))
+        )
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_reports_schedule_rate_limit_for_adaptive_backoff(self):
         with tempfile.TemporaryDirectory() as temporary:
             config = dataclasses.replace(
@@ -509,6 +782,718 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertFalse(reloaded.is_subscribed("111222"))
             self.assertTrue(reloaded.is_subscribed(config.telegram_chat_id))
 
+    @staticmethod
+    def _schedule_payload(remaining: int) -> dict:
+        return {
+            "data": [
+                {
+                    "scnsNm": "IMAX관",
+                    "scnYmd": "20260826",
+                    "scnsrtTm": "1430",
+                    "scnsNo": "13",
+                    "scnSseq": "4",
+                    "frSeatCnt": remaining,
+                    "stcnt": 200,
+                }
+            ]
+        }
+
+    def _watcher_with_three_alert_modes(self, temporary, name):
+        config = make_config(Path(temporary))
+        logger = logging.getLogger(f"watcher-{name}-{id(self)}")
+        logger.handlers = [logging.NullHandler()]
+        watcher = Watcher(config, logger=logger)
+        watcher.state.remove_subscriber(config.telegram_chat_id)
+        for chat_id, mode in (
+            ("1", ALERT_MODE_OPEN_ONLY),
+            ("2", ALERT_MODE_SEATS_ONLY),
+            ("3", ALERT_MODE_ALL),
+        ):
+            watcher.state.add_subscriber(chat_id)
+            watcher.state.set_alert_mode(chat_id, mode)
+        return watcher
+
+    def test_alert_mode_routes_open_and_seat_alerts_separately(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher_with_three_alert_modes(temporary, "alert-routing")
+            remaining = {"count": 10}
+            watcher.cgv.fetch_date = lambda _date: self._schedule_payload(
+                remaining["count"]
+            )
+            watcher.cgv.fetch_seat_snapshot = lambda session: SeatSnapshot(
+                total=session.remaining_seats,
+                general=session.remaining_seats - 2,
+                accessible=2,
+                mapped_total=session.remaining_seats,
+                available_rows=("B",),
+            )
+            sent = []
+            watcher.telegram.send_message = lambda text, **kwargs: sent.append(
+                (kwargs.get("chat_id"), text)
+            )
+
+            first = watcher.run_cycle()
+            self.assertEqual(first.new_sessions, 1)
+            self.assertEqual({chat_id for chat_id, _ in sent}, {"1", "3"})
+            self.assertIn("예매 오픈 감지", sent[0][1])
+
+            sent.clear()
+            remaining["count"] = 9
+            second = watcher.run_cycle()
+            self.assertEqual(second.seat_changes, 1)
+            self.assertEqual({chat_id for chat_id, _ in sent}, {"2", "3"})
+            self.assertIn("잔여 좌석 변경", sent[0][1])
+
+    def test_open_alert_is_marked_notified_even_with_no_open_subscribers(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher_with_three_alert_modes(temporary, "no-open-subs")
+            watcher.state.remove_subscriber("1")
+            watcher.state.remove_subscriber("3")
+            watcher.cgv.fetch_date = lambda _date: self._schedule_payload(10)
+            watcher.cgv.fetch_seat_snapshot = lambda session: SeatSnapshot(
+                total=session.remaining_seats,
+                general=session.remaining_seats - 2,
+                accessible=2,
+                mapped_total=session.remaining_seats,
+                available_rows=("B",),
+            )
+            sent = []
+            watcher.telegram.send_message = lambda text, **kwargs: sent.append(
+                (kwargs.get("chat_id"), text)
+            )
+
+            # Only a seats-only subscriber remains, so the open alert has no
+            # recipients.  It must still be recorded, or it would re-fire every
+            # cycle forever once an "all" subscriber joins later.
+            first = watcher.run_cycle()
+            second = watcher.run_cycle()
+
+            self.assertEqual(first.new_sessions, 1)
+            self.assertEqual(second.new_sessions, 0)
+            self.assertEqual(sent, [])
+
+    def _watcher_with_two_seat_audiences(self, temporary, name):
+        """Two seat-alert subscribers: 'open-info' accepts unclassified, 'strict' does not."""
+
+        config = make_config(Path(temporary))
+        logger = logging.getLogger(f"watcher-{name}-{id(self)}")
+        logger.handlers = [logging.NullHandler()]
+        watcher = Watcher(config, logger=logger)
+        watcher.state.remove_subscriber(config.telegram_chat_id)
+        for chat_id in ("open-info", "strict"):
+            watcher.state.add_subscriber(chat_id)
+        watcher.state.set_verified_seats_only("strict", True)
+        return watcher
+
+    def test_unclassified_seat_change_skips_verified_only_subscriber(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher_with_two_seat_audiences(temporary, "strict-seat")
+            remaining = {"count": 10}
+            watcher.cgv.fetch_date = lambda _date: self._schedule_payload(
+                remaining["count"]
+            )
+            # No general/accessible breakdown: CGV's detail response could not be
+            # classified, so the alert carries the "좌석 종류 미확인" fallback.
+            watcher.cgv.fetch_seat_snapshot = lambda session: SeatSnapshot(
+                total=session.remaining_seats
+            )
+            sent = []
+            watcher.telegram.send_message = lambda text, **kwargs: sent.append(
+                (kwargs.get("chat_id"), text)
+            )
+
+            watcher.run_cycle()
+            sent.clear()
+            remaining["count"] = 9
+            result = watcher.run_cycle()
+
+            self.assertEqual(result.seat_changes, 1)
+            self.assertEqual({chat_id for chat_id, _ in sent}, {"open-info"})
+            self.assertIn("좌석 종류 미확인", sent[0][1])
+
+    def test_classified_seat_change_reaches_verified_only_subscriber(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher_with_two_seat_audiences(temporary, "classified")
+            remaining = {"count": 10}
+            watcher.cgv.fetch_date = lambda _date: self._schedule_payload(
+                remaining["count"]
+            )
+            watcher.cgv.fetch_seat_snapshot = lambda session: SeatSnapshot(
+                total=session.remaining_seats,
+                general=session.remaining_seats - 2,
+                accessible=2,
+                mapped_total=session.remaining_seats,
+                available_rows=("B",),
+            )
+            sent = []
+            watcher.telegram.send_message = lambda text, **kwargs: sent.append(
+                (kwargs.get("chat_id"), text)
+            )
+
+            watcher.run_cycle()
+            sent.clear()
+            remaining["count"] = 9
+            result = watcher.run_cycle()
+
+            self.assertEqual(result.seat_changes, 1)
+            self.assertEqual(
+                {chat_id for chat_id, _ in sent}, {"open-info", "strict"}
+            )
+            self.assertNotIn("좌석 종류 미확인", sent[0][1])
+
+    def test_unclassified_seat_change_is_recorded_with_no_recipients(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher_with_two_seat_audiences(temporary, "strict-only")
+            watcher.state.remove_subscriber("open-info")
+            remaining = {"count": 10}
+            watcher.cgv.fetch_date = lambda _date: self._schedule_payload(
+                remaining["count"]
+            )
+            watcher.cgv.fetch_seat_snapshot = lambda session: SeatSnapshot(
+                total=session.remaining_seats
+            )
+            sent = []
+            watcher.telegram.send_message = lambda text, **kwargs: sent.append(
+                (kwargs.get("chat_id"), text)
+            )
+
+            watcher.run_cycle()
+            sent.clear()
+            remaining["count"] = 9
+            second = watcher.run_cycle()
+            third = watcher.run_cycle()
+
+            # Nobody wants the alert, but the snapshot must still advance so the
+            # same change is not re-evaluated every cycle forever.
+            self.assertEqual(second.seat_changes, 1)
+            self.assertEqual(third.seat_changes, 0)
+            self.assertEqual(sent, [])
+
+    def test_seat_info_commands_change_and_report_preference(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = dataclasses.replace(
+                make_config(Path(temporary)), subscriptions_enabled=True
+            )
+            logger = logging.getLogger(f"watcher-seat-cmd-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger)
+            replies = []
+
+            def batch(update_id, text, chat_id=111222):
+                return [
+                    {
+                        "update_id": update_id,
+                        "message": {
+                            "text": text,
+                            "chat": {"id": chat_id, "type": "private"},
+                        },
+                    }
+                ]
+
+            batches = [
+                batch(1, "/seat_verified", chat_id=555),
+                batch(2, "/start"),
+                batch(3, "/seat"),
+                batch(4, "/seat_verified@YongsanBot"),
+                batch(5, "/status"),
+                batch(6, "/seat 전체"),
+                batch(7, "/seat nonsense"),
+                batch(8, "/mode_open"),
+                batch(9, "/seat_verified"),
+            ]
+            watcher.telegram.get_updates = lambda **_kwargs: batches.pop(0)
+            watcher.telegram.send_message = lambda text, **kwargs: replies.append(
+                (kwargs.get("chat_id"), text)
+            )
+
+            watcher.sync_subscribers()
+            self.assertIn("구독 중이 아닙니다", replies[-1][1])
+
+            watcher.sync_subscribers()
+            self.assertFalse(watcher.state.verified_seats_only("111222"))
+
+            watcher.sync_subscribers()
+            self.assertIn("현재 잔여 좌석 알림 범위", replies[-1][1])
+
+            watcher.sync_subscribers()
+            self.assertTrue(watcher.state.verified_seats_only("111222"))
+            self.assertIn("일반 좌석이 확인된 알림만", replies[-1][1])
+
+            watcher.sync_subscribers()
+            self.assertIn("좌석 알림 범위:", replies[-1][1])
+
+            watcher.sync_subscribers()
+            self.assertFalse(watcher.state.verified_seats_only("111222"))
+
+            watcher.sync_subscribers()
+            self.assertIn("알 수 없는 좌석 알림 범위", replies[-1][1])
+
+            # Switching to open-only alerts makes the seat preference inert, and
+            # the reply should say so rather than silently accepting it.
+            watcher.sync_subscribers()
+            watcher.sync_subscribers()
+            self.assertTrue(watcher.state.verified_seats_only("111222"))
+            self.assertIn("잔여 좌석 알림을 받지 않는 설정", replies[-1][1])
+
+            reloaded = StateStore(config.state_file)
+            reloaded.load()
+            self.assertTrue(reloaded.verified_seats_only("111222"))
+
+    def _cursor_watcher(self, temporary, name, **overrides):
+        settings = {
+            "dynamic_date_window": True,
+            "target_window_days": 28,
+            "scan_mode": SCAN_MODE_CURSOR,
+            **overrides,
+        }
+        config = dataclasses.replace(make_config(Path(temporary)), **settings)
+        logger = logging.getLogger(f"cursor-{name}-{id(self)}")
+        logger.handlers = [logging.NullHandler()]
+        watcher = Watcher(config, logger=logger)
+        watcher.telegram.send_message = lambda text, **_kwargs: None
+        watcher.cgv.fetch_seat_snapshot = lambda session: SeatSnapshot(
+            total=session.remaining_seats,
+            general=session.remaining_seats - 2,
+            accessible=2,
+            mapped_total=session.remaining_seats,
+            available_rows=("B",),
+        )
+        return watcher
+
+    @staticmethod
+    def _dated_payload(show_date):
+        return {
+            "data": [
+                {
+                    "scnsNm": "IMAX관",
+                    "scnYmd": show_date.strftime("%Y%m%d"),
+                    "scnsrtTm": "1430",
+                    "scnsNo": "13",
+                    "scnSseq": "4",
+                    "frSeatCnt": 100,
+                    "stcnt": 200,
+                }
+            ]
+        }
+
+    def test_cursor_scan_narrows_requests_and_expands_on_a_new_opening(self):
+        today = dt.date(2026, 8, 13)
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(Config, "local_now", return_value=_kst(today)):
+                watcher = self._cursor_watcher(temporary, "expansion")
+                open_through = {"date": dt.date(2026, 8, 20)}
+                requested = []
+
+                def fetch(show_date):
+                    requested.append(show_date)
+                    if show_date <= open_through["date"]:
+                        return self._dated_payload(show_date)
+                    return {"data": []}
+
+                watcher.cgv.fetch_date = fetch
+
+                first = watcher.run_cycle()
+                self.assertTrue(first.full_scan)
+                self.assertEqual(first.requested_dates, 28)
+                self.assertEqual(
+                    watcher.state.frontier_date, dt.date(2026, 8, 20)
+                )
+
+                # Nothing new opened: the cursor asks for the open range plus a
+                # three-day probe only.
+                requested.clear()
+                second = watcher.run_cycle()
+                self.assertFalse(second.full_scan)
+                self.assertEqual(second.requested_dates, 11)
+                self.assertEqual(requested[-1], dt.date(2026, 8, 23))
+
+                # CGV opens further ahead; the probe catches it and the cycle
+                # widens to find the new end of the open range.
+                open_through["date"] = dt.date(2026, 8, 30)
+                requested.clear()
+                third = watcher.run_cycle()
+
+                self.assertFalse(third.full_scan)
+                self.assertGreater(third.requested_dates, 11)
+                self.assertIn(dt.date(2026, 8, 30), requested)
+                self.assertEqual(
+                    watcher.state.frontier_date, dt.date(2026, 8, 30)
+                )
+
+    def test_cursor_scan_detects_the_new_sessions_it_probes(self):
+        today = dt.date(2026, 8, 13)
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(Config, "local_now", return_value=_kst(today)):
+                watcher = self._cursor_watcher(temporary, "detect")
+                open_through = {"date": dt.date(2026, 8, 20)}
+                watcher.cgv.fetch_date = lambda show_date: (
+                    self._dated_payload(show_date)
+                    if show_date <= open_through["date"]
+                    else {"data": []}
+                )
+
+                watcher.run_cycle()
+                open_through["date"] = dt.date(2026, 8, 24)
+                result = watcher.run_cycle()
+
+                # 08-21 through 08-24 opened; all four must be reported.
+                self.assertEqual(result.new_sessions, 4)
+
+    def test_rate_limited_partial_scan_does_not_regress_the_frontier(self):
+        today = dt.date(2026, 8, 13)
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(Config, "local_now", return_value=_kst(today)):
+                watcher = self._cursor_watcher(temporary, "ratelimit")
+                watcher.cgv.fetch_date = lambda show_date: (
+                    self._dated_payload(show_date)
+                    if show_date <= dt.date(2026, 8, 20)
+                    else {"data": []}
+                )
+                watcher.run_cycle()
+                self.assertEqual(
+                    watcher.state.frontier_date, dt.date(2026, 8, 20)
+                )
+
+                # Every later request fails, so this cycle observes only 08-14.
+                def limited(show_date):
+                    if show_date > dt.date(2026, 8, 14):
+                        raise FetchError("CGV 응답 오류: HTTP 429")
+                    return self._dated_payload(show_date)
+
+                watcher.cgv.fetch_date = limited
+                result = watcher.run_cycle()
+
+                self.assertGreater(result.rate_limited_requests, 0)
+                self.assertEqual(
+                    watcher.state.frontier_date, dt.date(2026, 8, 20)
+                )
+
+    def test_full_scan_mode_keeps_requesting_every_date(self):
+        today = dt.date(2026, 8, 13)
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(Config, "local_now", return_value=_kst(today)):
+                watcher = self._cursor_watcher(
+                    temporary, "fullmode", scan_mode=SCAN_MODE_FULL
+                )
+                watcher.cgv.fetch_date = lambda show_date: (
+                    self._dated_payload(show_date)
+                    if show_date <= dt.date(2026, 8, 20)
+                    else {"data": []}
+                )
+
+                for _ in range(3):
+                    result = watcher.run_cycle()
+                    self.assertTrue(result.full_scan)
+                    self.assertEqual(result.requested_dates, 28)
+
+    def test_frontier_survives_a_restart_and_keeps_the_cursor_narrow(self):
+        today = dt.date(2026, 8, 13)
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(Config, "local_now", return_value=_kst(today)):
+                watcher = self._cursor_watcher(temporary, "restart")
+                watcher.cgv.fetch_date = lambda show_date: (
+                    self._dated_payload(show_date)
+                    if show_date <= dt.date(2026, 8, 20)
+                    else {"data": []}
+                )
+                watcher.run_cycle()
+
+                # A fresh process reads the frontier back from the state file,
+                # so only the first cycle after a restart sweeps the window.
+                restarted = self._cursor_watcher(temporary, "restart-2")
+                restarted.cgv.fetch_date = watcher.cgv.fetch_date
+                restarted._cycle_index = 1
+
+                plan = restarted._plan_scan(today)
+                self.assertFalse(plan.full_scan)
+                self.assertEqual(len(plan.dates), 11)
+
+    def _watcher_for_showtime(self, temporary, name, start_time, **overrides):
+        """A watcher whose only session starts at ``start_time`` on 2026-08-13."""
+
+        settings = {
+            "dynamic_date_window": False,
+            "target_start": dt.date(2026, 8, 13),
+            "target_end": dt.date(2026, 8, 13),
+            **overrides,
+        }
+        config = dataclasses.replace(make_config(Path(temporary)), **settings)
+        logger = logging.getLogger(f"closed-{name}-{id(self)}")
+        logger.handlers = [logging.NullHandler()]
+        watcher = Watcher(config, logger=logger)
+        remaining = {"count": 100}
+        watcher.cgv.fetch_date = lambda _date: {
+            "data": [
+                {
+                    "scnsNm": "IMAX관",
+                    "scnYmd": "20260813",
+                    "scnsrtTm": start_time,
+                    "scnsNo": "13",
+                    "scnSseq": "4",
+                    "frSeatCnt": remaining["count"],
+                    "stcnt": 200,
+                }
+            ]
+        }
+        watcher.cgv.fetch_seat_snapshot = lambda session: SeatSnapshot(
+            total=session.remaining_seats,
+            general=session.remaining_seats - 2,
+            accessible=2,
+            mapped_total=session.remaining_seats,
+            available_rows=("B",),
+        )
+        return watcher, remaining
+
+    def test_seat_change_on_a_started_showing_is_not_alerted(self):
+        now = _kst(dt.date(2026, 8, 13), hour=16)
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(Config, "local_now", return_value=now):
+                # The 14:30 showing already started; CGV still reports it.
+                watcher, remaining = self._watcher_for_showtime(
+                    temporary, "past", "1430"
+                )
+                sent = []
+                watcher.telegram.send_message = lambda text, **_k: sent.append(text)
+
+                first = watcher.run_cycle()
+                remaining["count"] = 99
+                second = watcher.run_cycle()
+
+                self.assertEqual(first.new_sessions, 0)
+                self.assertEqual(first.suppressed_closed, 1)
+                self.assertEqual(second.seat_changes, 0)
+                self.assertEqual(sent, [])
+
+    def test_seat_change_on_an_upcoming_showing_is_still_alerted(self):
+        now = _kst(dt.date(2026, 8, 13), hour=16)
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(Config, "local_now", return_value=now):
+                watcher, remaining = self._watcher_for_showtime(
+                    temporary, "future", "1900"
+                )
+                sent = []
+                watcher.telegram.send_message = lambda text, **_k: sent.append(text)
+
+                first = watcher.run_cycle()
+                remaining["count"] = 99
+                second = watcher.run_cycle()
+
+                self.assertEqual(first.new_sessions, 1)
+                self.assertEqual(first.suppressed_closed, 0)
+                self.assertEqual(second.seat_changes, 1)
+                self.assertEqual(len(sent), 2)
+
+    def test_booking_close_margin_suppresses_showings_about_to_start(self):
+        now = _kst(dt.date(2026, 8, 13), hour=16)
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(Config, "local_now", return_value=now):
+                # 16:20 is still ahead, but within a 30 minute close margin.
+                watcher, _ = self._watcher_for_showtime(
+                    temporary,
+                    "margin",
+                    "1620",
+                    booking_close_margin_minutes=30,
+                )
+                watcher.telegram.send_message = lambda text, **_k: None
+
+                result = watcher.run_cycle()
+
+                self.assertEqual(result.suppressed_closed, 1)
+                self.assertEqual(result.new_sessions, 0)
+
+    def test_showing_starting_after_the_margin_is_kept(self):
+        now = _kst(dt.date(2026, 8, 13), hour=16)
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(Config, "local_now", return_value=now):
+                watcher, _ = self._watcher_for_showtime(
+                    temporary,
+                    "margin-keep",
+                    "1640",
+                    booking_close_margin_minutes=30,
+                )
+                watcher.telegram.send_message = lambda text, **_k: None
+
+                result = watcher.run_cycle()
+
+                self.assertEqual(result.suppressed_closed, 0)
+                self.assertEqual(result.new_sessions, 1)
+
+    def test_session_without_a_usable_start_time_is_never_suppressed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = make_config(Path(temporary))
+            logger = logging.getLogger(f"closed-notime-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger)
+            session = BookingSession(date="2026-08-13", start_time="")
+
+            bookable, closed = watcher._split_closed_sessions([session])
+
+            self.assertEqual(bookable, [session])
+            self.assertEqual(closed, [])
+
+    def test_fetch_error_alert_reaches_every_alert_mode(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher_with_three_alert_modes(temporary, "error-fanout")
+
+            def fail(_date):
+                raise FetchError("CGV 연결 실패: 테스트")
+
+            watcher.cgv.fetch_date = fail
+            sent = []
+            watcher.telegram.send_message = lambda text, **kwargs: sent.append(
+                (kwargs.get("chat_id"), text)
+            )
+
+            watcher.run_cycle()
+
+            self.assertEqual({chat_id for chat_id, _ in sent}, {"1", "2", "3"})
+            self.assertIn("CGV 감시 조회 오류", sent[0][1])
+
+    def test_run_cycle_prunes_records_for_shows_that_already_played(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = make_config(Path(temporary))
+            logger = logging.getLogger(f"watcher-prune-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger)
+            stale = "0013:30001323:2026-01-01:14:30"
+            watcher.state.data["notified"][stale] = {"date": "2026-01-01"}
+            watcher.state.set_seat_snapshot(stale, SeatSnapshot(total=4))
+            watcher.cgv.fetch_date = lambda _date: {"data": []}
+            watcher.telegram.send_message = lambda text, **_kwargs: None
+
+            watcher.run_cycle()
+
+            self.assertNotIn(stale, watcher.state.data["notified"])
+            self.assertNotIn(stale, watcher.state.data["seat_counts"])
+            reloaded = StateStore(config.state_file)
+            reloaded.load()
+            self.assertNotIn(stale, reloaded.data["notified"])
+
+    def test_mode_commands_change_and_report_alert_preference(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = dataclasses.replace(
+                make_config(Path(temporary)), subscriptions_enabled=True
+            )
+            logger = logging.getLogger(f"watcher-mode-cmd-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger)
+            replies = []
+
+            def batch(update_id, text, chat_id=111222):
+                return [
+                    {
+                        "update_id": update_id,
+                        "message": {
+                            "text": text,
+                            "chat": {"id": chat_id, "type": "private"},
+                        },
+                    }
+                ]
+
+            batches = [
+                batch(1, "/mode_seats", chat_id=555),
+                batch(2, "/start"),
+                batch(3, "/mode_seats@YongsanBot"),
+                batch(4, "/status"),
+                batch(5, "/mode"),
+                batch(6, "/mode 오픈"),
+                batch(7, "/mode nonsense"),
+            ]
+            watcher.telegram.get_updates = lambda **_kwargs: batches.pop(0)
+            watcher.telegram.send_message = lambda text, **kwargs: replies.append(
+                (kwargs.get("chat_id"), text)
+            )
+
+            watcher.sync_subscribers()
+            self.assertIn("먼저 /start", replies[-1][1])
+            self.assertEqual(watcher.state.alert_mode("555"), ALERT_MODE_ALL)
+
+            watcher.sync_subscribers()
+            self.assertEqual(watcher.state.alert_mode("111222"), ALERT_MODE_ALL)
+
+            watcher.sync_subscribers()
+            self.assertEqual(
+                watcher.state.alert_mode("111222"), ALERT_MODE_SEATS_ONLY
+            )
+            self.assertIn("잔여 좌석만", replies[-1][1])
+
+            watcher.sync_subscribers()
+            self.assertIn("알림 종류: 잔여 좌석만", replies[-1][1])
+
+            watcher.sync_subscribers()
+            self.assertIn("현재 알림 종류: 잔여 좌석만", replies[-1][1])
+
+            watcher.sync_subscribers()
+            self.assertEqual(
+                watcher.state.alert_mode("111222"), ALERT_MODE_OPEN_ONLY
+            )
+
+            watcher.sync_subscribers()
+            self.assertIn("알 수 없는 알림 종류", replies[-1][1])
+            self.assertEqual(
+                watcher.state.alert_mode("111222"), ALERT_MODE_OPEN_ONLY
+            )
+
+            reloaded = StateStore(config.state_file)
+            reloaded.load()
+            self.assertEqual(reloaded.alert_mode("111222"), ALERT_MODE_OPEN_ONLY)
+
+    def test_only_a_join_or_leave_logs_the_subscriber_count(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = dataclasses.replace(
+                make_config(Path(temporary)), subscriptions_enabled=True
+            )
+            logger = logging.getLogger(f"watcher-subcount-log-{id(self)}")
+            records = []
+
+            class Capture(logging.Handler):
+                def emit(self, record):
+                    records.append(record.getMessage())
+
+            logger.handlers = [Capture()]
+            logger.setLevel(logging.INFO)
+            watcher = Watcher(config, logger=logger)
+            watcher.telegram.send_message = lambda text, **_kwargs: None
+
+            def batch(update_id, text):
+                return [
+                    {
+                        "update_id": update_id,
+                        "message": {
+                            "text": text,
+                            "chat": {"id": 4242, "type": "private"},
+                        },
+                    }
+                ]
+
+            def counted(label):
+                return [line for line in records if "구독자 변경" in line]
+
+            batches = [
+                batch(1, "/start"),
+                batch(2, "/status"),
+                batch(3, "/help"),
+                batch(4, "/mode_open"),
+                batch(5, "/start"),
+                batch(6, "안녕하세요"),
+                batch(7, "/stop"),
+            ]
+            watcher.telegram.get_updates = lambda **_kwargs: batches.pop(0)
+
+            watcher.sync_subscribers()
+            self.assertEqual(len(counted("join")), 1)
+
+            # Reads, a settings change, a repeat /start and plain chatter all
+            # advance the update offset but leave the roster alone.
+            for _ in range(5):
+                watcher.sync_subscribers()
+            self.assertEqual(len(counted("quiet")), 1)
+            self.assertEqual(watcher.state.telegram_update_offset, 7)
+
+            watcher.sync_subscribers()
+            self.assertEqual(len(counted("leave")), 2)
+            self.assertFalse(watcher.state.is_subscribed("4242"))
+
     def test_desc_command_explains_bot_and_usage(self):
         with tempfile.TemporaryDirectory() as temporary:
             config = dataclasses.replace(
@@ -547,6 +1532,96 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertIn("/start — 알림 구독", description)
             self.assertIn("예매 바로가기 링크 열기", description)
             self.assertIn("/stop — 알림 해지", description)
+
+    def test_coffee_command_shows_kofi_donation_link(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = dataclasses.replace(
+                make_config(Path(temporary)), subscriptions_enabled=True
+            )
+            logger = logging.getLogger(f"watcher-coffee-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger)
+            replies = []
+            watcher.telegram.get_updates = lambda **_kwargs: [
+                {
+                    "update_id": 21,
+                    "message": {
+                        "text": "/coffee@YongsanBot",
+                        "chat": {
+                            "id": 111222,
+                            "type": "private",
+                            "first_name": "구독자",
+                        },
+                    },
+                }
+            ]
+            watcher.telegram.send_message = (
+                lambda text, **kwargs: replies.append((kwargs.get("chat_id"), text))
+            )
+
+            watcher.sync_subscribers()
+
+            self.assertEqual(replies[0][0], "111222")
+            self.assertIn("커피 한 잔 후원", replies[0][1])
+            self.assertIn("https://example.invalid/support", replies[0][1])
+            self.assertIn("모든 알림 기능은 동일", replies[0][1])
+
+    def test_telegram_commands_are_polled_while_cgv_scan_is_blocked(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = dataclasses.replace(
+                make_config(Path(temporary)),
+                subscriptions_enabled=True,
+                telegram_command_poll_seconds=2,
+            )
+            logger = logging.getLogger(f"watcher-command-poll-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger)
+            scan_started = threading.Event()
+            release_scan = threading.Event()
+            command_replied = threading.Event()
+            command_stop = threading.Event()
+
+            def blocked_fetch(_date):
+                scan_started.set()
+                release_scan.wait(2)
+                return {"data": []}
+
+            watcher.cgv.fetch_date = blocked_fetch
+            watcher.telegram.get_updates = lambda **_kwargs: [
+                {
+                    "update_id": 22,
+                    "message": {
+                        "text": "/start",
+                        "chat": {
+                            "id": 111222,
+                            "type": "private",
+                            "first_name": "구독자",
+                        },
+                    },
+                }
+            ]
+
+            def record_reply(_text, **_kwargs):
+                command_replied.set()
+                command_stop.set()
+
+            watcher.telegram.send_message = record_reply
+            scan_thread = threading.Thread(target=watcher.run_cycle)
+            command_thread = threading.Thread(
+                target=run_command_loop,
+                args=(watcher, command_stop),
+            )
+            scan_thread.start()
+            self.assertTrue(scan_started.wait(1))
+            command_thread.start()
+            try:
+                self.assertTrue(command_replied.wait(1))
+                self.assertTrue(watcher.state.is_subscribed("111222"))
+            finally:
+                command_stop.set()
+                release_scan.set()
+                command_thread.join(2)
+                scan_thread.join(2)
 
     def test_successful_send_is_persisted_and_not_repeated(self):
         with tempfile.TemporaryDirectory() as temporary:

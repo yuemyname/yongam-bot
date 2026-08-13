@@ -21,6 +21,7 @@ import re
 import signal
 import ssl
 import sys
+import threading
 import time
 from typing import Any, Iterable, Iterator, Mapping, Sequence
 import urllib.error
@@ -36,6 +37,100 @@ DEFAULT_BOOKING_URL = "https://cgv.co.kr/cnm/movieBook/movie"
 DEFAULT_SEAT_PAGE_URL = "https://cgv.co.kr/cnm/selectVisitorCnt"
 DEFAULT_SITE_NAME = "용산아이파크몰"
 UNCLASSIFIED_ALERT_MIN_SEATS = 7
+STATE_VERSION = 6
+
+# Scanning strategy.  "full" requests every date in the window each cycle.
+# "cursor" requests only the already-open range plus a short probe past the
+# frontier, which is where a new booking opening can first appear.
+SCAN_MODE_FULL = "full"
+SCAN_MODE_CURSOR = "cursor"
+SCAN_MODES = (SCAN_MODE_FULL, SCAN_MODE_CURSOR)
+DEFAULT_SCAN_MODE = SCAN_MODE_FULL
+
+# Alert categories a broadcast can belong to.  "system" messages (fetch error
+# notices) always reach every subscriber regardless of their preference.
+ALERT_OPEN = "open"
+ALERT_SEATS = "seats"
+# A seat-change alert CGV's detail response could not classify.  It reaches the
+# seat-alert subscribers who did not ask for verified seat information only.
+ALERT_SEATS_UNCLASSIFIED = "seats_unclassified"
+ALERT_SYSTEM = "system"
+
+# Per-subscriber alert preference.  Subscribers stored before this feature have
+# no saved mode and fall back to DEFAULT_ALERT_MODE, preserving old behaviour.
+ALERT_MODE_ALL = "all"
+ALERT_MODE_OPEN_ONLY = "open"
+ALERT_MODE_SEATS_ONLY = "seats"
+DEFAULT_ALERT_MODE = ALERT_MODE_ALL
+ALERT_MODES: dict[str, frozenset[str]] = {
+    ALERT_MODE_ALL: frozenset({ALERT_OPEN, ALERT_SEATS}),
+    ALERT_MODE_OPEN_ONLY: frozenset({ALERT_OPEN}),
+    ALERT_MODE_SEATS_ONLY: frozenset({ALERT_SEATS}),
+}
+ALERT_MODE_LABELS = {
+    ALERT_MODE_ALL: "신규 오픈 + 잔여 좌석",
+    ALERT_MODE_OPEN_ONLY: "신규 오픈만",
+    ALERT_MODE_SEATS_ONLY: "잔여 좌석만",
+}
+# One-tap commands matter more than typing arguments on a phone keyboard, so
+# each mode gets its own command as well as a "/mode <value>" argument form.
+MODE_COMMAND_TARGETS = {
+    "/mode_all": ALERT_MODE_ALL,
+    "/mode_open": ALERT_MODE_OPEN_ONLY,
+    "/mode_seats": ALERT_MODE_SEATS_ONLY,
+}
+MODE_COMMANDS = {"/mode", "/alert", *MODE_COMMAND_TARGETS}
+ALERT_MODE_ALIASES = {
+    "all": ALERT_MODE_ALL,
+    "both": ALERT_MODE_ALL,
+    "전체": ALERT_MODE_ALL,
+    "모두": ALERT_MODE_ALL,
+    "open": ALERT_MODE_OPEN_ONLY,
+    "오픈": ALERT_MODE_OPEN_ONLY,
+    "예매": ALERT_MODE_OPEN_ONLY,
+    "seat": ALERT_MODE_SEATS_ONLY,
+    "seats": ALERT_MODE_SEATS_ONLY,
+    "좌석": ALERT_MODE_SEATS_ONLY,
+    "잔여": ALERT_MODE_SEATS_ONLY,
+}
+MODE_GUIDE = (
+    "알림 종류를 고를 수 있습니다.\n"
+    "/mode_all - 신규 오픈 + 잔여 좌석 (기본)\n"
+    "/mode_open - 신규 오픈만\n"
+    "/mode_seats - 잔여 좌석만"
+)
+
+# Whether a subscriber accepts seat-change alerts CGV could not classify.
+# Stored per subscriber; absent means "accept them", matching old behaviour.
+SEAT_INFO_COMMAND_TARGETS = {
+    "/seat_verified": True,
+    "/seat_all": False,
+}
+SEAT_INFO_COMMANDS = {"/seat", "/seatinfo", *SEAT_INFO_COMMAND_TARGETS}
+SEAT_INFO_ALIASES = {
+    "verified": True,
+    "확인": True,
+    "일반": True,
+    "all": False,
+    "전체": False,
+    "미확인": False,
+}
+SEAT_INFO_LABELS = {
+    True: "일반 좌석이 확인된 알림만",
+    False: "좌석 종류 미확인 알림도 포함",
+}
+SEAT_INFO_GUIDE = (
+    "잔여 좌석 알림의 범위를 고를 수 있습니다.\n"
+    "/seat_all - 좌석 종류 미확인 알림도 받기 (기본)\n"
+    "/seat_verified - 일반 좌석이 확인된 알림만 받기\n\n"
+    "CGV 좌석 상세 조회가 실패하면 좌석 종류를 확인할 수 없어 "
+    "'좌석 종류 미확인' 표시로 알림이 갑니다. "
+    "/seat_verified를 고르면 이런 알림은 받지 않습니다."
+)
+
+# Keep one extra day so a subscriber in a different timezone never loses the
+# de-duplication record for a show that is still "today" for them.
+STATE_RETENTION_DAYS = 1
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
     "AppleWebKit/537.36 (KHTML, like Gecko) "
@@ -74,6 +169,15 @@ def _parse_int(value: str, *, name: str, minimum: int, maximum: int) -> int:
             f"{name} 값은 {minimum}~{maximum} 범위여야 합니다."
         )
     return parsed
+
+
+def _parse_scan_mode(value: str) -> str:
+    mode = str(value).strip().lower()
+    if mode not in SCAN_MODES:
+        raise ConfigurationError(
+            f"SCAN_MODE 값은 {' 또는 '.join(SCAN_MODES)} 여야 합니다."
+        )
+    return mode
 
 
 def _parse_date(value: str, *, name: str) -> dt.date:
@@ -146,6 +250,7 @@ class Config:
     target_start: dt.date
     target_end: dt.date
     poll_interval_seconds: int
+    telegram_command_poll_seconds: int
     cgv_request_spacing_seconds: int
     rate_limit_backoff_initial_seconds: int
     rate_limit_backoff_max_seconds: int
@@ -154,6 +259,11 @@ class Config:
     imax_code_values: tuple[str, ...]
     strict_imax_match: bool
     subscriptions_enabled: bool
+    scan_mode: str
+    booking_close_margin_minutes: int
+    cursor_probe_days: int
+    cursor_expansion_days: int
+    full_scan_every_cycles: int
     error_alert_cooldown_seconds: int
     state_file: Path
     log_file: Path
@@ -272,6 +382,12 @@ class Config:
                 minimum=30,
                 maximum=86400,
             ),
+            telegram_command_poll_seconds=_parse_int(
+                value("TELEGRAM_COMMAND_POLL_SECONDS", "2"),
+                name="TELEGRAM_COMMAND_POLL_SECONDS",
+                minimum=1,
+                maximum=60,
+            ),
             cgv_request_spacing_seconds=_parse_int(
                 value("CGV_REQUEST_SPACING_SECONDS", "2"),
                 name="CGV_REQUEST_SPACING_SECONDS",
@@ -305,6 +421,31 @@ class Config:
                 value("SUBSCRIPTIONS_ENABLED", "true"),
                 name="SUBSCRIPTIONS_ENABLED",
             ),
+            scan_mode=_parse_scan_mode(value("SCAN_MODE", DEFAULT_SCAN_MODE)),
+            booking_close_margin_minutes=_parse_int(
+                value("BOOKING_CLOSE_MARGIN_MINUTES", "0"),
+                name="BOOKING_CLOSE_MARGIN_MINUTES",
+                minimum=0,
+                maximum=240,
+            ),
+            cursor_probe_days=_parse_int(
+                value("CURSOR_PROBE_DAYS", "3"),
+                name="CURSOR_PROBE_DAYS",
+                minimum=1,
+                maximum=28,
+            ),
+            cursor_expansion_days=_parse_int(
+                value("CURSOR_EXPANSION_DAYS", "21"),
+                name="CURSOR_EXPANSION_DAYS",
+                minimum=1,
+                maximum=60,
+            ),
+            full_scan_every_cycles=_parse_int(
+                value("FULL_SCAN_EVERY_CYCLES", "10"),
+                name="FULL_SCAN_EVERY_CYCLES",
+                minimum=1,
+                maximum=1440,
+            ),
             error_alert_cooldown_seconds=_parse_int(
                 value("ERROR_ALERT_COOLDOWN_SECONDS", "21600"),
                 name="ERROR_ALERT_COOLDOWN_SECONDS",
@@ -315,8 +456,11 @@ class Config:
             log_file=log_file,
         )
 
+    def local_now(self) -> dt.datetime:
+        return dt.datetime.now(ZoneInfo(self.timezone_name))
+
     def local_today(self) -> dt.date:
-        return dt.datetime.now(ZoneInfo(self.timezone_name)).date()
+        return self.local_now().date()
 
     def target_range(self, *, today: dt.date | None = None) -> tuple[dt.date, dt.date]:
         if not self.dynamic_date_window:
@@ -346,6 +490,23 @@ class BookingSession:
     def notification_key(self, *, site_no: str, movie_no: str) -> str:
         # The user-visible uniqueness requirement is a show date and start time.
         return f"{site_no}:{movie_no}:{self.date}:{self.start_time}"
+
+    def start_datetime(self, timezone_name: str) -> dt.datetime | None:
+        """Local start time, or None when the schedule had no usable time."""
+
+        try:
+            day = dt.date.fromisoformat(self.date)
+            hour, minute = (int(part) for part in self.start_time.split(":", 1))
+            return dt.datetime(
+                day.year,
+                day.month,
+                day.day,
+                hour,
+                minute,
+                tzinfo=ZoneInfo(timezone_name),
+            )
+        except (TypeError, ValueError, ZoneInfoNotFoundError):
+            return None
 
 
 def _normalized_key(value: Any) -> str:
@@ -968,165 +1129,333 @@ class TelegramClient:
         return [item for item in updates if isinstance(item, Mapping)]
 
 
+def _state_key_date(key: str, record: Any) -> dt.date | None:
+    """Recover the show date for a stored record, or None when unknown."""
+
+    candidates: list[str] = []
+    if isinstance(record, Mapping):
+        stored = record.get("date")
+        if isinstance(stored, str):
+            candidates.append(stored)
+    parts = str(key).split(":")
+    if len(parts) >= 3:
+        candidates.append(parts[2])
+    for candidate in candidates:
+        try:
+            return dt.date.fromisoformat(candidate.strip())
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _expired_state_key(key: str, record: Any, cutoff: dt.date) -> bool:
+    show_date = _state_key_date(key, record)
+    return show_date is not None and show_date < cutoff
+
+
 class StateStore:
     def __init__(self, path: Path):
         self.path = path
+        self._lock = threading.RLock()
         self.data: dict[str, Any] = {
-            "version": 4,
+            "version": STATE_VERSION,
             "notified": {},
             "seat_counts": {},
             "subscribers": {},
             "subscribers_initialized": False,
             "telegram_update_offset": 0,
+            "frontier_date": "",
             "last_error_fingerprint": "",
             "last_error_notified_at": "",
         }
 
     def load(self) -> None:
-        if not self.path.exists():
-            return
-        try:
-            loaded = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError) as exc:
-            raise RuntimeError(
-                f"중복 방지 상태 파일을 읽을 수 없습니다: {self.path}"
-            ) from exc
-        if not isinstance(loaded, dict) or not isinstance(loaded.get("notified", {}), dict):
-            raise RuntimeError(f"중복 방지 상태 파일 형식이 올바르지 않습니다: {self.path}")
-        if not isinstance(loaded.get("seat_counts", {}), dict):
-            raise RuntimeError(f"좌석 수 상태 파일 형식이 올바르지 않습니다: {self.path}")
-        if not isinstance(loaded.get("subscribers", {}), dict):
-            raise RuntimeError(f"구독자 상태 파일 형식이 올바르지 않습니다: {self.path}")
-        self.data.update(loaded)
-        self.data["version"] = 4
-        self.data.setdefault("seat_counts", {})
-        self.data.setdefault("subscribers", {})
-        self.data.setdefault("subscribers_initialized", False)
-        self.data.setdefault("telegram_update_offset", 0)
+        with self._lock:
+            if not self.path.exists():
+                return
+            try:
+                loaded = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError) as exc:
+                raise RuntimeError(
+                    f"중복 방지 상태 파일을 읽을 수 없습니다: {self.path}"
+                ) from exc
+            if not isinstance(loaded, dict) or not isinstance(loaded.get("notified", {}), dict):
+                raise RuntimeError(f"중복 방지 상태 파일 형식이 올바르지 않습니다: {self.path}")
+            if not isinstance(loaded.get("seat_counts", {}), dict):
+                raise RuntimeError(f"좌석 수 상태 파일 형식이 올바르지 않습니다: {self.path}")
+            if not isinstance(loaded.get("subscribers", {}), dict):
+                raise RuntimeError(f"구독자 상태 파일 형식이 올바르지 않습니다: {self.path}")
+            self.data.update(loaded)
+            self.data["version"] = STATE_VERSION
+            self.data.setdefault("seat_counts", {})
+            self.data.setdefault("subscribers", {})
+            self.data.setdefault("subscribers_initialized", False)
+            self.data.setdefault("telegram_update_offset", 0)
+            self.data.setdefault("frontier_date", "")
 
     def was_notified(self, key: str) -> bool:
-        return key in self.data["notified"]
+        with self._lock:
+            return key in self.data["notified"]
 
     def mark_notified(self, key: str, session: BookingSession) -> None:
-        self.data["notified"][key] = {
-            "notified_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "date": session.date,
-            "start_time": session.start_time,
-            "screen_name": session.screen_name,
-            "remaining_seats": session.remaining_seats,
-            "total_seats": session.total_seats,
-        }
+        with self._lock:
+            self.data["notified"][key] = {
+                "notified_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "date": session.date,
+                "start_time": session.start_time,
+                "screen_name": session.screen_name,
+                "remaining_seats": session.remaining_seats,
+                "total_seats": session.total_seats,
+            }
+
+    def prune_expired(self, today: dt.date) -> int:
+        """Drop notification and seat records for shows that already played.
+
+        Keys look like ``siteNo:movNo:YYYY-MM-DD:HH:MM`` so the show date is the
+        third colon-separated field.  Anything unparseable is kept: an unknown
+        key is far cheaper than a duplicate alert.
+        """
+
+        cutoff = today - dt.timedelta(days=STATE_RETENTION_DAYS)
+        removed = 0
+        with self._lock:
+            for bucket in ("notified", "seat_counts"):
+                records = self.data.get(bucket)
+                if not isinstance(records, dict):
+                    continue
+                for key in [
+                    key
+                    for key in records
+                    if _expired_state_key(key, records.get(key), cutoff)
+                ]:
+                    del records[key]
+                    removed += 1
+        return removed
 
     @property
     def subscribers_initialized(self) -> bool:
-        return bool(self.data.get("subscribers_initialized", False))
+        with self._lock:
+            return bool(self.data.get("subscribers_initialized", False))
 
     def initialize_subscribers(self, initial_chat_id: str) -> None:
-        if initial_chat_id:
-            self.add_subscriber(initial_chat_id, label="초기 관리자")
-        self.data["subscribers_initialized"] = True
+        with self._lock:
+            if initial_chat_id:
+                self.add_subscriber(initial_chat_id, label="초기 관리자")
+            self.data["subscribers_initialized"] = True
 
     def subscriber_ids(self) -> tuple[str, ...]:
-        return tuple(str(chat_id) for chat_id in self.data["subscribers"])
+        with self._lock:
+            return tuple(str(chat_id) for chat_id in self.data["subscribers"])
 
     def is_subscribed(self, chat_id: str) -> bool:
-        return str(chat_id) in self.data["subscribers"]
+        with self._lock:
+            return str(chat_id) in self.data["subscribers"]
+
+    def alert_mode(self, chat_id: str) -> str:
+        """Return a subscriber's alert preference, defaulting to everything."""
+
+        with self._lock:
+            record = self.data["subscribers"].get(str(chat_id))
+            if not isinstance(record, Mapping):
+                return DEFAULT_ALERT_MODE
+            mode = record.get("alert_mode")
+            if isinstance(mode, str) and mode in ALERT_MODES:
+                return mode
+            return DEFAULT_ALERT_MODE
+
+    def set_alert_mode(self, chat_id: str, mode: str) -> bool:
+        """Store a new preference; returns False when it was already set."""
+
+        if mode not in ALERT_MODES:
+            raise ValueError(f"알 수 없는 알림 모드: {mode}")
+        with self._lock:
+            record = self.data["subscribers"].get(str(chat_id))
+            if not isinstance(record, Mapping):
+                return False
+            if record.get("alert_mode", DEFAULT_ALERT_MODE) == mode:
+                return False
+            updated = dict(record)
+            updated["alert_mode"] = mode
+            self.data["subscribers"][str(chat_id)] = updated
+            return True
+
+    def verified_seats_only(self, chat_id: str) -> bool:
+        """Whether this subscriber declined unclassified seat-change alerts."""
+
+        with self._lock:
+            record = self.data["subscribers"].get(str(chat_id))
+            if not isinstance(record, Mapping):
+                return False
+            return bool(record.get("verified_seats_only", False))
+
+    def set_verified_seats_only(self, chat_id: str, value: bool) -> bool:
+        """Store the seat-detail preference; returns False when unchanged."""
+
+        with self._lock:
+            record = self.data["subscribers"].get(str(chat_id))
+            if not isinstance(record, Mapping):
+                return False
+            if bool(record.get("verified_seats_only", False)) is bool(value):
+                return False
+            updated = dict(record)
+            updated["verified_seats_only"] = bool(value)
+            self.data["subscribers"][str(chat_id)] = updated
+            return True
+
+    def subscriber_ids_for(self, category: str) -> tuple[str, ...]:
+        """Subscribers who opted in to this alert category."""
+
+        if category == ALERT_SYSTEM:
+            return self.subscriber_ids()
+        if category == ALERT_SEATS_UNCLASSIFIED:
+            return tuple(
+                chat_id
+                for chat_id in self.subscriber_ids_for(ALERT_SEATS)
+                if not self.verified_seats_only(chat_id)
+            )
+        with self._lock:
+            return tuple(
+                str(chat_id)
+                for chat_id in self.data["subscribers"]
+                if category in ALERT_MODES[self.alert_mode(chat_id)]
+            )
 
     def add_subscriber(
         self, chat_id: str, *, label: str = "", chat_type: str = ""
     ) -> bool:
-        key = str(chat_id)
-        if key in self.data["subscribers"]:
-            return False
-        self.data["subscribers"][key] = {
-            "subscribed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "label": label[:100],
-            "chat_type": chat_type[:30],
-        }
-        return True
+        with self._lock:
+            key = str(chat_id)
+            if key in self.data["subscribers"]:
+                return False
+            self.data["subscribers"][key] = {
+                "subscribed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "label": label[:100],
+                "chat_type": chat_type[:30],
+                "alert_mode": DEFAULT_ALERT_MODE,
+                "verified_seats_only": False,
+            }
+            return True
 
     def remove_subscriber(self, chat_id: str) -> bool:
-        return self.data["subscribers"].pop(str(chat_id), None) is not None
+        with self._lock:
+            return self.data["subscribers"].pop(str(chat_id), None) is not None
 
     @property
     def telegram_update_offset(self) -> int:
-        value = self.data.get("telegram_update_offset", 0)
-        return value if isinstance(value, int) and value >= 0 else 0
+        with self._lock:
+            value = self.data.get("telegram_update_offset", 0)
+            return value if isinstance(value, int) and value >= 0 else 0
 
     def set_telegram_update_offset(self, offset: int) -> None:
-        self.data["telegram_update_offset"] = max(0, int(offset))
+        with self._lock:
+            self.data["telegram_update_offset"] = max(0, int(offset))
+
+    @property
+    def frontier_date(self) -> dt.date | None:
+        """Latest show date an IMAX session was ever observed on."""
+
+        with self._lock:
+            raw = self.data.get("frontier_date", "")
+            if not isinstance(raw, str) or not raw:
+                return None
+            try:
+                return dt.date.fromisoformat(raw)
+            except ValueError:
+                return None
+
+    def advance_frontier(self, observed: dt.date) -> bool:
+        """Move the frontier forward only.
+
+        A cycle cut short by HTTP 429 sees fewer dates than it asked for, so
+        letting the frontier fall back to that partial maximum would make the
+        watcher re-probe ground it already covered — and, worse, treat already
+        known sessions as new.  Only advancing keeps a failed scan harmless.
+        """
+
+        with self._lock:
+            current = self.frontier_date
+            if current is not None and observed <= current:
+                return False
+            self.data["frontier_date"] = observed.isoformat()
+            return True
 
     def seat_snapshot(self, key: str) -> SeatSnapshot | None:
-        raw = self.data["seat_counts"].get(key)
-        if not isinstance(raw, Mapping):
-            return None
-        total = _nonnegative_int(raw.get("total"))
-        if total is None:
-            return None
-        raw_rows = raw.get("available_rows")
-        available_rows = None
-        if isinstance(raw_rows, list) and all(
-            isinstance(row, str) for row in raw_rows
-        ):
-            available_rows = tuple(raw_rows)
-        return SeatSnapshot(
-            total=total,
-            general=_nonnegative_int(raw.get("general")),
-            accessible=_nonnegative_int(raw.get("accessible")),
-            mapped_total=_nonnegative_int(raw.get("mapped_total")),
-            available_rows=available_rows,
-        )
+        with self._lock:
+            raw = self.data["seat_counts"].get(key)
+            if not isinstance(raw, Mapping):
+                return None
+            total = _nonnegative_int(raw.get("total"))
+            if total is None:
+                return None
+            raw_rows = raw.get("available_rows")
+            available_rows = None
+            if isinstance(raw_rows, list) and all(
+                isinstance(row, str) for row in raw_rows
+            ):
+                available_rows = tuple(raw_rows)
+            return SeatSnapshot(
+                total=total,
+                general=_nonnegative_int(raw.get("general")),
+                accessible=_nonnegative_int(raw.get("accessible")),
+                mapped_total=_nonnegative_int(raw.get("mapped_total")),
+                available_rows=available_rows,
+            )
 
     def set_seat_snapshot(self, key: str, snapshot: SeatSnapshot) -> None:
-        self.data["seat_counts"][key] = {
-            "observed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-            "total": snapshot.total,
-            "general": snapshot.general,
-            "accessible": snapshot.accessible,
-            "mapped_total": snapshot.mapped_total,
-            "available_rows": (
-                list(snapshot.available_rows)
-                if snapshot.available_rows is not None
-                else None
-            ),
-        }
+        with self._lock:
+            self.data["seat_counts"][key] = {
+                "observed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "total": snapshot.total,
+                "general": snapshot.general,
+                "accessible": snapshot.accessible,
+                "mapped_total": snapshot.mapped_total,
+                "available_rows": (
+                    list(snapshot.available_rows)
+                    if snapshot.available_rows is not None
+                    else None
+                ),
+            }
 
     def save(self) -> None:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.path.with_name(f".{self.path.name}.tmp")
-        rendered = json.dumps(self.data, ensure_ascii=False, indent=2, sort_keys=True)
-        with temporary.open("w", encoding="utf-8") as handle:
-            handle.write(rendered)
-            handle.write("\n")
-            handle.flush()
-            os.fsync(handle.fileno())
-        temporary.replace(self.path)
+        with self._lock:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
+            temporary = self.path.with_name(f".{self.path.name}.tmp")
+            rendered = json.dumps(self.data, ensure_ascii=False, indent=2, sort_keys=True)
+            with temporary.open("w", encoding="utf-8") as handle:
+                handle.write(rendered)
+                handle.write("\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            temporary.replace(self.path)
 
     def should_notify_error(self, fingerprint: str, cooldown_seconds: int) -> bool:
-        if fingerprint != self.data.get("last_error_fingerprint", ""):
-            return True
-        raw_last = self.data.get("last_error_notified_at", "")
-        try:
-            last = dt.datetime.fromisoformat(raw_last)
-        except (TypeError, ValueError):
-            return True
-        if last.tzinfo is None:
-            last = last.replace(tzinfo=dt.timezone.utc)
-        elapsed = dt.datetime.now(dt.timezone.utc) - last
-        return elapsed.total_seconds() >= cooldown_seconds
+        with self._lock:
+            if fingerprint != self.data.get("last_error_fingerprint", ""):
+                return True
+            raw_last = self.data.get("last_error_notified_at", "")
+            try:
+                last = dt.datetime.fromisoformat(raw_last)
+            except (TypeError, ValueError):
+                return True
+            if last.tzinfo is None:
+                last = last.replace(tzinfo=dt.timezone.utc)
+            elapsed = dt.datetime.now(dt.timezone.utc) - last
+            return elapsed.total_seconds() >= cooldown_seconds
 
     def mark_error_notified(self, fingerprint: str) -> None:
-        self.data["last_error_fingerprint"] = fingerprint
-        self.data["last_error_notified_at"] = dt.datetime.now(
-            dt.timezone.utc
-        ).isoformat()
+        with self._lock:
+            self.data["last_error_fingerprint"] = fingerprint
+            self.data["last_error_notified_at"] = dt.datetime.now(
+                dt.timezone.utc
+            ).isoformat()
 
     def clear_error(self) -> bool:
-        if not self.data.get("last_error_fingerprint"):
-            return False
-        self.data["last_error_fingerprint"] = ""
-        self.data["last_error_notified_at"] = ""
-        return True
+        with self._lock:
+            if not self.data.get("last_error_fingerprint"):
+                return False
+            self.data["last_error_fingerprint"] = ""
+            self.data["last_error_notified_at"] = ""
+            return True
 
 
 def _session_line(session: BookingSession) -> str:
@@ -1320,6 +1649,28 @@ class CycleResult:
     rate_limited_requests: int = 0
     schedule_skipped_dates: int = 0
     seat_detail_skipped: int = 0
+    requested_dates: int = 0
+    full_scan: bool = True
+    suppressed_closed: int = 0
+
+
+@dataclasses.dataclass(frozen=True)
+class ScanPlan:
+    """Which dates one cycle requests, and how far it may widen."""
+
+    dates: tuple[dt.date, ...]
+    full_scan: bool
+    # Last already-open date. Anything past it is probe territory: a session
+    # found there means a new booking opening.
+    open_end: dt.date | None = None
+    window_end: dt.date | None = None
+
+    def probe_hit(self, session_map: Mapping[tuple[str, str], BookingSession]) -> bool:
+        if self.open_end is None:
+            return False
+        return any(
+            date_text > self.open_end.isoformat() for date_text, _ in session_map
+        )
 
 
 class Watcher:
@@ -1341,11 +1692,142 @@ class Watcher:
         )
         self.state = StateStore(config.state_file)
         self._last_cgv_request_finished_at: float | None = None
+        # Cycle 0 always sweeps the full window; a cursor scan runs in between.
+        self._cycle_index = 0
         self.state.load()
         if not self.state.subscribers_initialized:
             self.state.initialize_subscribers(config.telegram_chat_id)
             if not self.dry_run:
                 self.state.save()
+
+    def _plan_scan(self, today: dt.date) -> ScanPlan:
+        """Choose the dates to request this cycle.
+
+        Full scans cover the whole window.  Cursor scans cover the open range
+        plus a short probe, which is contiguous because ``open_end`` is never
+        older than yesterday.
+        """
+
+        window = self.config.target_dates(today=today)
+        if not window or self.config.scan_mode == SCAN_MODE_FULL:
+            return ScanPlan(dates=tuple(window), full_scan=True)
+
+        frontier = self.state.frontier_date
+        # No frontier yet (first run, or a wiped volume) means there is nothing
+        # to probe past, so the window has to be swept once to establish one.
+        if frontier is None:
+            return ScanPlan(dates=tuple(window), full_scan=True)
+        if self._cycle_index % self.config.full_scan_every_cycles == 0:
+            return ScanPlan(dates=tuple(window), full_scan=True)
+
+        window_end = window[-1]
+        # Yesterday as the floor keeps the probe anchored to today once every
+        # observed show has played.
+        open_end = min(max(frontier, today - dt.timedelta(days=1)), window_end)
+        probe_end = min(
+            open_end + dt.timedelta(days=self.config.cursor_probe_days), window_end
+        )
+        return ScanPlan(
+            dates=tuple(date for date in window if date <= probe_end),
+            full_scan=False,
+            open_end=open_end,
+            window_end=window_end,
+        )
+
+    def _expansion_dates(self, plan: ScanPlan) -> list[dt.date]:
+        if plan.open_end is None or plan.window_end is None or not plan.dates:
+            return []
+        expansion_end = min(
+            plan.open_end + dt.timedelta(days=self.config.cursor_expansion_days),
+            plan.window_end,
+        )
+        start = plan.dates[-1] + dt.timedelta(days=1)
+        return [
+            start + dt.timedelta(days=offset)
+            for offset in range((expansion_end - start).days + 1)
+        ]
+
+    def _fetch_schedules(
+        self,
+        dates: Sequence[dt.date],
+        payloads: dict[dt.date, Any],
+        errors: dict[dt.date, str],
+    ) -> tuple[bool, int]:
+        """Request each date in order; returns (rate limited, dates skipped)."""
+
+        for index, show_date in enumerate(dates):
+            self._wait_for_cgv_request_slot()
+            try:
+                payloads[show_date] = self.cgv.fetch_date(show_date)
+            except FetchError as exc:
+                message = str(exc)
+                errors[show_date] = message
+                if "HTTP 429" in message:
+                    skipped = len(dates) - index - 1
+                    self.logger.warning(
+                        "CGV HTTP 429 감지: 남은 일정 조회 %d일을 즉시 생략합니다.",
+                        skipped,
+                    )
+                    return True, skipped
+            except Exception as exc:  # Keep a single malformed date from stopping the watcher.
+                errors[show_date] = f"예상하지 못한 조회 오류: {type(exc).__name__}"
+            finally:
+                self._mark_cgv_request_finished()
+        return False, 0
+
+    def _extract_sessions(
+        self, payloads: Mapping[dt.date, Any]
+    ) -> dict[tuple[str, str], BookingSession]:
+        session_map: dict[tuple[str, str], BookingSession] = {}
+        for show_date, payload in payloads.items():
+            for session in extract_sessions(
+                payload,
+                requested_date=show_date,
+                keywords=self.config.imax_keywords,
+                code_values=self.config.imax_code_values,
+                strict_imax_match=self.config.strict_imax_match,
+            ):
+                session_map[(session.date, session.start_time)] = session
+        return session_map
+
+    def _split_closed_sessions(
+        self, sessions: Sequence[BookingSession]
+    ) -> tuple[list[BookingSession], list[BookingSession]]:
+        """Separate showings that can still be booked from ones that cannot.
+
+        CGV keeps returning a showing after it starts, and its seat counts keep
+        moving, but nobody can book it any more.  A session whose schedule had
+        no usable start time is treated as bookable: guessing it closed would
+        silently drop a real alert.
+        """
+
+        cutoff = self.config.local_now() + dt.timedelta(
+            minutes=self.config.booking_close_margin_minutes
+        )
+        bookable: list[BookingSession] = []
+        closed: list[BookingSession] = []
+        for session in sessions:
+            starts_at = session.start_datetime(self.config.timezone_name)
+            if starts_at is not None and starts_at <= cutoff:
+                closed.append(session)
+            else:
+                bookable.append(session)
+        return bookable, closed
+
+    def _advance_frontier(
+        self, session_map: Mapping[tuple[str, str], BookingSession]
+    ) -> bool:
+        if not session_map:
+            return False
+        latest = max(date_text for date_text, _ in session_map)
+        try:
+            observed = dt.date.fromisoformat(latest)
+        except ValueError:
+            return False
+        if not self.state.advance_frontier(observed):
+            return False
+        self.logger.info("예매 오픈 관측 최대 상영일: %s", observed.isoformat())
+        return True
 
     def _wait_for_cgv_request_slot(self) -> None:
         """Keep CGV requests spaced apart instead of sending them in a burst."""
@@ -1360,8 +1842,17 @@ class Watcher:
     def _mark_cgv_request_finished(self) -> None:
         self._last_cgv_request_finished_at = time.monotonic()
 
-    def _broadcast_message(self, text: str) -> tuple[int, int, int]:
-        subscriber_ids = self.state.subscriber_ids()
+    def _broadcast_message(
+        self, text: str, *, category: str = ALERT_SYSTEM
+    ) -> tuple[int, int, int]:
+        """Send to subscribers opted in to ``category``.
+
+        The returned total counts only those recipients, so callers that gate
+        state updates on delivery still advance when nobody wants this
+        category (total == 0) instead of retrying forever.
+        """
+
+        subscriber_ids = self.state.subscriber_ids_for(category)
         delivered = 0
         failed = 0
         for chat_id in subscriber_ids:
@@ -1373,8 +1864,93 @@ class Watcher:
             else:
                 delivered += 1
         if not subscriber_ids:
-            self.logger.warning("등록된 Telegram 구독자가 없어 알림을 전송하지 않습니다.")
+            if self.state.subscriber_ids():
+                self.logger.info(
+                    "'%s' 알림을 받는 구독자가 없어 전송을 생략합니다.", category
+                )
+            else:
+                self.logger.warning(
+                    "등록된 Telegram 구독자가 없어 알림을 전송하지 않습니다."
+                )
         return delivered, failed, len(subscriber_ids)
+
+    def _handle_mode_command(
+        self, chat_id: str, command: str, argument: str
+    ) -> tuple[str, bool]:
+        """Return the reply for an alert-mode command and whether state changed."""
+
+        requested = MODE_COMMAND_TARGETS.get(command)
+        if requested is None and argument:
+            requested = ALERT_MODE_ALIASES.get(argument)
+            if requested is None:
+                return (f"알 수 없는 알림 종류입니다.\n\n{MODE_GUIDE}", False)
+
+        current = self.state.alert_mode(chat_id)
+        if requested is None:
+            if not self.state.is_subscribed(chat_id):
+                return (
+                    "🔕 현재 구독 중이 아닙니다. /start로 구독한 뒤 알림 종류를 "
+                    f"고를 수 있습니다.\n\n{MODE_GUIDE}",
+                    False,
+                )
+            return (
+                f"🔔 현재 알림 종류: {ALERT_MODE_LABELS[current]}\n\n{MODE_GUIDE}",
+                False,
+            )
+
+        if not self.state.is_subscribed(chat_id):
+            return (
+                "먼저 /start로 구독해주세요. 구독 후에 알림 종류를 고를 수 있습니다.",
+                False,
+            )
+
+        changed = self.state.set_alert_mode(chat_id, requested)
+        label = ALERT_MODE_LABELS[requested]
+        # Every label ends in a consonant, so "으로" is always the right particle.
+        if not changed:
+            return (f"🔔 이미 '{label}'으로 설정되어 있습니다.", False)
+        return (
+            f"✅ 알림 종류를 '{label}'으로 변경했습니다.\n\n{MODE_GUIDE}",
+            True,
+        )
+
+    def _handle_seat_info_command(
+        self, chat_id: str, command: str, argument: str
+    ) -> tuple[str, bool]:
+        """Return the reply for a seat-detail command and whether state changed."""
+
+        requested = SEAT_INFO_COMMAND_TARGETS.get(command)
+        if requested is None and argument:
+            requested = SEAT_INFO_ALIASES.get(argument)
+            if requested is None:
+                return (f"알 수 없는 좌석 알림 범위입니다.\n\n{SEAT_INFO_GUIDE}", False)
+
+        if not self.state.is_subscribed(chat_id):
+            return (
+                "🔕 현재 구독 중이 아닙니다. /start로 구독한 뒤 설정할 수 있습니다."
+                f"\n\n{SEAT_INFO_GUIDE}",
+                False,
+            )
+
+        # The preference is stored either way, but it cannot take effect while
+        # seat alerts themselves are switched off.
+        note = ""
+        if ALERT_SEATS not in ALERT_MODES[self.state.alert_mode(chat_id)]:
+            note = "\n\n참고: 현재 잔여 좌석 알림을 받지 않는 설정입니다. /mode 확인"
+
+        if requested is None:
+            current = self.state.verified_seats_only(chat_id)
+            return (
+                f"💺 현재 잔여 좌석 알림 범위\n→ {SEAT_INFO_LABELS[current]}"
+                f"{note}\n\n{SEAT_INFO_GUIDE}",
+                False,
+            )
+
+        changed = self.state.set_verified_seats_only(chat_id, requested)
+        label = SEAT_INFO_LABELS[requested]
+        if not changed:
+            return (f"💺 이미 이렇게 설정되어 있습니다.\n→ {label}{note}", False)
+        return (f"✅ 잔여 좌석 알림 범위를 변경했습니다.\n→ {label}{note}", True)
 
     def sync_subscribers(self) -> None:
         """Apply Telegram /start and /stop commands to the persistent list."""
@@ -1389,7 +1965,11 @@ class Watcher:
             self.logger.warning("%s", exc)
             return
 
+        # Any incoming update advances the offset and so has to be saved, but
+        # only an actual join or leave is worth an INFO line — otherwise every
+        # /status or /help looks like the subscriber list moved.
         state_changed = False
+        subscribers_changed = False
         for update in sorted(
             updates,
             key=lambda item: _nonnegative_int(item.get("update_id")) or 0,
@@ -1412,7 +1992,9 @@ class Watcher:
                 continue
 
             chat_id = str(chat["id"])
-            command = text.split(maxsplit=1)[0].lower().split("@", 1)[0]
+            fields = text.split()
+            command = fields[0].lower().split("@", 1)[0]
+            argument = fields[1].lower() if len(fields) > 1 else ""
             label = str(
                 chat.get("title")
                 or chat.get("username")
@@ -1427,6 +2009,7 @@ class Watcher:
                     chat_id, label=label, chat_type=chat_type
                 )
                 state_changed = state_changed or added
+                subscribers_changed = subscribers_changed or added
                 reply = (
                     "✅ CGV 용산 IMAX 알림 구독이 완료되었습니다."
                     if added
@@ -1434,29 +2017,57 @@ class Watcher:
                 )
                 reply += (
                     "\n\n예매 오픈과 좌석 수 변경을 알려드릴게요."
-                    "\n알림 해지: /stop\n구독 상태: /status"
+                    f"\n\n{MODE_GUIDE}"
+                    "\n\n알림 해지: /stop\n구독 상태: /status"
                 )
             elif command in {"/stop", "/unsubscribe"}:
                 removed = self.state.remove_subscriber(chat_id)
                 state_changed = state_changed or removed
+                subscribers_changed = subscribers_changed or removed
                 reply = (
                     "🔕 알림 구독을 해지했습니다. 다시 받으려면 /start를 보내주세요."
                     if removed
                     else "현재 알림을 구독하고 있지 않습니다. 구독하려면 /start를 보내주세요."
                 )
             elif command == "/status":
-                reply = (
-                    "✅ 현재 CGV 용산 IMAX 알림을 구독 중입니다."
-                    if self.state.is_subscribed(chat_id)
-                    else "🔕 현재 구독 중이 아닙니다. 알림을 받으려면 /start를 보내주세요."
+                if self.state.is_subscribed(chat_id):
+                    mode = self.state.alert_mode(chat_id)
+                    mode_label = ALERT_MODE_LABELS[mode]
+                    reply = (
+                        "✅ 현재 CGV 용산 IMAX 알림을 구독 중입니다.\n"
+                        f"알림 종류: {mode_label}"
+                    )
+                    if ALERT_SEATS in ALERT_MODES[mode]:
+                        seat_label = SEAT_INFO_LABELS[
+                            self.state.verified_seats_only(chat_id)
+                        ]
+                        reply += f"\n좌석 알림 범위: {seat_label}"
+                    reply += "\n\n알림 종류 변경: /mode\n좌석 알림 범위 변경: /seat"
+                else:
+                    reply = (
+                        "🔕 현재 구독 중이 아닙니다. "
+                        "알림을 받으려면 /start를 보내주세요."
+                    )
+            elif command in MODE_COMMANDS:
+                reply, mode_changed = self._handle_mode_command(
+                    chat_id, command, argument
                 )
+                state_changed = state_changed or mode_changed
+            elif command in SEAT_INFO_COMMANDS:
+                reply, seat_info_changed = self._handle_seat_info_command(
+                    chat_id, command, argument
+                )
+                state_changed = state_changed or seat_info_changed
             elif command == "/help":
                 reply = (
                     "🎬 CGV 용산 IMAX 알림 봇\n\n"
                     "/start - 알림 구독\n"
                     "/stop - 알림 해지\n"
                     "/status - 구독 상태 확인\n"
+                    "/mode - 알림 종류 선택\n"
+                    "/seat - 잔여 좌석 알림 범위 선택\n"
                     "/desc - 봇 설명과 사용 방법\n"
+                    "/coffee - 개발자에게 커피 후원\n"
                     "/help - 사용법 보기"
                 )
             elif command in {"/desc", "/description"}:
@@ -1473,13 +2084,30 @@ class Watcher:
                     "• 장애인석만 남은 경우\n"
                     "• A열만 남은 경우\n"
                     "• 잔여 좌석이 0석인 경우\n\n"
+                    "🔧 알림 종류 선택\n"
+                    "• /mode_all — 신규 오픈 + 잔여 좌석 (기본)\n"
+                    "• /mode_open — 신규 오픈만\n"
+                    "• /mode_seats — 잔여 좌석만\n\n"
+                    "💺 잔여 좌석 알림 범위\n"
+                    "• /seat_all — 좌석 종류 미확인 알림도 받기 (기본)\n"
+                    "• /seat_verified — 일반 좌석이 확인된 알림만 받기\n\n"
                     "📌 사용 방법\n"
                     "1. /start — 알림 구독\n"
                     "2. 알림이 오면 예매 바로가기 링크 열기\n"
                     "3. CGV 화면에서 IMAX 버튼 선택 후 예매\n\n"
+                    "/mode — 현재 알림 종류 확인·변경\n"
+                    "/seat — 잔여 좌석 알림 범위 확인·변경\n"
                     "/status — 구독 상태 확인\n"
                     "/stop — 알림 해지\n"
+                    "/coffee — 개발자에게 커피 후원\n"
                     "/help — 전체 명령어 보기"
+                )
+            elif command in {"/coffee", "/donate"}:
+                reply = (
+                    "☕ 개발자에게 커피 한 잔 후원하기\n\n"
+                    "용아맥 알림 봇이 도움이 되었다면 Ko-fi에서 후원할 수 있어요.\n"
+                    "https://example.invalid/support\n\n"
+                    "후원 여부와 관계없이 모든 알림 기능은 동일하게 제공됩니다."
                 )
             else:
                 reply = "사용 가능한 명령어를 보려면 /help를 보내주세요."
@@ -1488,54 +2116,75 @@ class Watcher:
                 self.telegram.send_message(reply, chat_id=chat_id)
             except TelegramError as exc:
                 self.logger.warning("Telegram 구독 명령 답장 실패: %s", exc)
+            else:
+                self.logger.debug("Telegram 명령 처리: %s", command)
 
         if state_changed:
             self.state.save()
+        if subscribers_changed:
             self.logger.info(
-                "Telegram 구독 명령 처리 완료: 현재 구독자 %d명",
+                "Telegram 구독자 변경: 현재 %d명",
                 len(self.state.subscriber_ids()),
             )
 
     def run_cycle(self) -> CycleResult:
-        self.sync_subscribers()
-        dates = self.config.target_dates()
+        today = self.config.local_today()
+        plan = self._plan_scan(today)
+        dates = list(plan.dates)
+        pruned_records = 0 if self.dry_run else self.state.prune_expired(today)
+        if pruned_records:
+            self.logger.info(
+                "지난 상영일 상태 기록 %d개를 정리했습니다.", pruned_records
+            )
         payloads: dict[dt.date, Any] = {}
         errors: dict[dt.date, str] = {}
-        schedule_skipped_dates = 0
-        rate_limit_detected = False
 
-        for index, show_date in enumerate(dates):
-            self._wait_for_cgv_request_slot()
-            try:
-                payloads[show_date] = self.cgv.fetch_date(show_date)
-            except FetchError as exc:
-                message = str(exc)
-                errors[show_date] = message
-                if "HTTP 429" in message:
-                    rate_limit_detected = True
-                    schedule_skipped_dates = len(dates) - index - 1
-                    self.logger.warning(
-                        "CGV HTTP 429 감지: 남은 일정 조회 %d일을 즉시 생략합니다.",
-                        schedule_skipped_dates,
-                    )
-                    break
-            except Exception as exc:  # Keep a single malformed date from stopping the watcher.
-                errors[show_date] = f"예상하지 못한 조회 오류: {type(exc).__name__}"
-            finally:
-                self._mark_cgv_request_finished()
+        rate_limit_detected, schedule_skipped_dates = self._fetch_schedules(
+            dates, payloads, errors
+        )
+        session_map = self._extract_sessions(payloads)
 
-        session_map: dict[tuple[str, str], BookingSession] = {}
-        for show_date, payload in payloads.items():
-            for session in extract_sessions(
-                payload,
-                requested_date=show_date,
-                keywords=self.config.imax_keywords,
-                code_values=self.config.imax_code_values,
-                strict_imax_match=self.config.strict_imax_match,
-            ):
-                session_map[(session.date, session.start_time)] = session
+        # The probe found a session past the frontier, so a new booking opening
+        # started.  Widen the scan now to find where the newly opened range
+        # ends, instead of creeping forward a few days per cycle.
+        if (
+            not plan.full_scan
+            and not rate_limit_detected
+            and plan.probe_hit(session_map)
+        ):
+            expansion = self._expansion_dates(plan)
+            if expansion:
+                self.logger.info(
+                    "예매 오픈 감지: %s까지 확장 조회합니다(%d일).",
+                    expansion[-1].isoformat(),
+                    len(expansion),
+                )
+                expansion_limited, expansion_skipped = self._fetch_schedules(
+                    expansion, payloads, errors
+                )
+                rate_limit_detected = rate_limit_detected or expansion_limited
+                schedule_skipped_dates += expansion_skipped
+                dates.extend(expansion)
+                session_map = self._extract_sessions(payloads)
 
-        sessions = sorted(session_map.values())
+        frontier_advanced = self._advance_frontier(session_map)
+        self._cycle_index += 1
+        self.logger.info(
+            "조회 범위: %s 모드, %d일 요청 (%s~%s)",
+            "전체" if plan.full_scan else "커서",
+            len(dates),
+            dates[0].isoformat() if dates else "-",
+            dates[-1].isoformat() if dates else "-",
+        )
+
+        sessions, closed_sessions = self._split_closed_sessions(
+            sorted(session_map.values())
+        )
+        if closed_sessions:
+            self.logger.info(
+                "알림 제외: 상영이 시작돼 예매가 마감된 회차 %d개",
+                len(closed_sessions),
+            )
         session_keys = {
             session: session.notification_key(
                 site_no=self.config.site_no, movie_no=self.config.movie_no
@@ -1670,7 +2319,9 @@ class Watcher:
             and snapshots[session_keys[session]].alertable
         ]
 
-        state_changed = False
+        state_changed = bool(pruned_records) or (
+            frontier_advanced and not self.dry_run
+        )
         suppressed_sold_out = len(sold_out_new_sessions)
         deferred_seat_detail_keys = {
             session_keys[session] for session in deferred_new_sessions
@@ -1720,7 +2371,9 @@ class Watcher:
                     self.config,
                     unclassified_keys=unclassified_new_keys,
                 ):
-                    delivered, failed, total = self._broadcast_message(text)
+                    delivered, failed, total = self._broadcast_message(
+                        text, category=ALERT_OPEN
+                    )
                     if total and not delivered:
                         break
                     for session in chunk_sessions:
@@ -1811,7 +2464,12 @@ class Watcher:
                 )
                 continue
             delivered, failed, total = self._broadcast_message(
-                seat_change_message(session, previous, current, self.config)
+                seat_change_message(session, previous, current, self.config),
+                category=(
+                    ALERT_SEATS_UNCLASSIFIED
+                    if current.uses_unclassified_fallback
+                    else ALERT_SEATS
+                ),
             )
             if delivered or total == 0:
                 self.state.set_seat_snapshot(key, current)
@@ -1858,7 +2516,9 @@ class Watcher:
                     )
                     + "감시기는 계속 실행되며 자동 대기 후 다시 시도합니다."
                 )
-                delivered, _failed, total = self._broadcast_message(error_text)
+                delivered, _failed, total = self._broadcast_message(
+                    error_text, category=ALERT_SYSTEM
+                )
                 if delivered or total == 0:
                     self.state.mark_error_notified(fingerprint)
                     state_changed = True
@@ -1871,7 +2531,8 @@ class Watcher:
         self.logger.info(
             "조회 완료: 성공 %d일, 오류 %d일, IMAX 회차 %d개, 신규 %d개, "
             "좌석변경 %d개, 장애인석만 남아 제외 %d개, A열만 남아 제외 %d개, "
-            "0석 제외 %d개, 좌석판별 대기 %d개, 미판별 7석 이상 알림 %d개, "
+            "0석 제외 %d개, 예매 마감 제외 %d개, 좌석판별 대기 %d개, "
+            "미판별 7석 이상 알림 %d개, "
             "HTTP 429 %d개, 일정 생략 %d일, 좌석상세 생략 %d개",
             len(payloads),
             len(errors),
@@ -1881,6 +2542,7 @@ class Watcher:
             suppressed_accessible_only,
             suppressed_row_a_only,
             suppressed_sold_out,
+            len(closed_sessions),
             len(deferred_seat_detail_keys),
             unclassified_fallback_alerts,
             rate_limited_requests,
@@ -1902,6 +2564,9 @@ class Watcher:
             rate_limited_requests=rate_limited_requests,
             schedule_skipped_dates=schedule_skipped_dates,
             seat_detail_skipped=seat_detail_skipped,
+            requested_dates=len(dates),
+            full_scan=plan.full_scan,
+            suppressed_closed=len(closed_sessions),
         )
 
 
@@ -1933,6 +2598,17 @@ def rate_limit_backoff_seconds(config: Config, consecutive_cycles: int) -> int:
         config.poll_interval_seconds,
         min(cooldown, config.rate_limit_backoff_max_seconds),
     )
+
+
+def run_command_loop(watcher: Watcher, stop_event: threading.Event) -> None:
+    """Keep Telegram commands responsive without delaying CGV requests."""
+
+    while not stop_event.is_set():
+        try:
+            watcher.sync_subscribers()
+        except Exception:
+            watcher.logger.exception("Telegram 명령 처리 중 예상하지 못한 오류")
+        stop_event.wait(watcher.config.telegram_command_poll_seconds)
 
 
 def configure_logging(config: Config, *, verbose: bool = False) -> logging.Logger:
@@ -2092,8 +2768,14 @@ def main(argv: Sequence[str] | None = None) -> int:
         config.poll_interval_seconds,
     )
     logger.info("CGV 로그인 토큰과 로그인 쿠키는 사용하지 않습니다.")
+    if config.subscriptions_enabled:
+        logger.info(
+            "Telegram 명령은 CGV 조회와 별도로 %d초 간격으로 확인합니다.",
+            config.telegram_command_poll_seconds,
+        )
 
     if args.once:
+        watcher.sync_subscribers()
         result = watcher.run_cycle()
         return 0 if result.successful_dates else 3
 
@@ -2106,6 +2788,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     signal.signal(signal.SIGINT, request_stop)
     signal.signal(signal.SIGTERM, request_stop)
 
+    command_stop_event = threading.Event()
+    command_thread: threading.Thread | None = None
+    if config.subscriptions_enabled and not args.dry_run:
+        command_thread = threading.Thread(
+            target=run_command_loop,
+            args=(watcher, command_stop_event),
+            name="telegram-command-poller",
+            daemon=True,
+        )
+        command_thread.start()
+
     consecutive_rate_limit_cycles = 0
     while not stop_requested:
         if (
@@ -2113,7 +2806,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             and config.local_today() > config.target_end
         ):
             logger.info("감시 대상 마지막 날짜가 지나 정상 종료합니다.")
-            return 0
+            break
         started = time.monotonic()
         result = watcher.run_cycle()
         if result.rate_limited_requests:
@@ -2142,6 +2835,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         while not stop_requested and time.monotonic() < deadline:
             time.sleep(min(0.5, deadline - time.monotonic()))
 
+    command_stop_event.set()
+    if command_thread is not None:
+        command_thread.join(timeout=config.request_timeout_seconds + 1)
     logger.info("사용자 요청으로 감시기를 종료합니다.")
     return 0
 
