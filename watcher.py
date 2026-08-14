@@ -8,10 +8,12 @@ credentials are neither accepted nor sent.
 from __future__ import annotations
 
 import argparse
+import concurrent.futures
 import dataclasses
 import datetime as dt
 import getpass
 import hashlib
+import http.client
 import json
 import logging
 from logging.handlers import RotatingFileHandler
@@ -37,7 +39,21 @@ DEFAULT_BOOKING_URL = "https://cgv.co.kr/cnm/movieBook/movie"
 DEFAULT_SEAT_PAGE_URL = "https://cgv.co.kr/cnm/selectVisitorCnt"
 DEFAULT_SITE_NAME = "용산아이파크몰"
 UNCLASSIFIED_ALERT_MIN_SEATS = 7
-STATE_VERSION = 6
+STATE_VERSION = 10
+TELEGRAM_BROADCAST_WORKERS = 4
+# Printed once per cycle so a long log can be read cycle by cycle.
+CYCLE_SEPARATOR = "─" * 60
+# Telegram descriptions that mean the chat is permanently unreachable.
+UNRECOVERABLE_CHAT_MARKERS = (
+    "bot was blocked",
+    "user is deactivated",
+    "bot was kicked",
+    "chat not found",
+    "peer_id_invalid",
+    "bot can't initiate conversation",
+)
+# A queued retry that never succeeds is dropped rather than kept forever.
+PENDING_DELIVERY_TTL_HOURS = 24
 
 # Scanning strategy.  "full" requests every date in the window each cycle.
 # "cursor" requests only the already-open range plus a short probe past the
@@ -45,7 +61,7 @@ STATE_VERSION = 6
 SCAN_MODE_FULL = "full"
 SCAN_MODE_CURSOR = "cursor"
 SCAN_MODES = (SCAN_MODE_FULL, SCAN_MODE_CURSOR)
-DEFAULT_SCAN_MODE = SCAN_MODE_FULL
+DEFAULT_SCAN_MODE = SCAN_MODE_CURSOR
 
 # Alert categories a broadcast can belong to.  "system" messages (fetch error
 # notices) always reach every subscriber regardless of their preference.
@@ -116,15 +132,17 @@ SEAT_INFO_ALIASES = {
     "미확인": False,
 }
 SEAT_INFO_LABELS = {
-    True: "일반 좌석이 확인된 알림만",
-    False: "좌석 종류 미확인 알림도 포함",
+    True: "A열 제외 좌석이 확인된 알림만",
+    False: "A열 여부 미확인 알림도 포함",
 }
+# Operator-only. Deliberately left out of /help and the BotFather command list.
+ADMIN_STATS_COMMANDS = {"/stats", "/subscribers"}
 SEAT_INFO_GUIDE = (
     "잔여 좌석 알림의 범위를 고를 수 있습니다.\n"
-    "/seat_all - 좌석 종류 미확인 알림도 받기 (기본)\n"
-    "/seat_verified - 일반 좌석이 확인된 알림만 받기\n\n"
-    "CGV 좌석 상세 조회가 실패하면 좌석 종류를 확인할 수 없어 "
-    "'좌석 종류 미확인' 표시로 알림이 갑니다. "
+    "/seat_all - A열 여부 미확인 알림도 받기 (기본)\n"
+    "/seat_verified - A열 제외 좌석이 확인된 알림만 받기\n\n"
+    "CGV 좌석 상세 조회가 실패하면 A열 여부를 확인할 수 없어 "
+    "'A열 여부 미확인' 표시로 알림이 갑니다. "
     "/seat_verified를 고르면 이런 알림은 받지 않습니다."
 )
 
@@ -148,6 +166,34 @@ class FetchError(RuntimeError):
 
 class TelegramError(RuntimeError):
     """A safe-to-display Telegram API error."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        status_code: int | None = None,
+        description: str = "",
+    ):
+        super().__init__(message)
+        self.status_code = status_code
+        self.description = description
+
+    @property
+    def recipient_gone(self) -> bool:
+        """Whether this chat can never receive a message again.
+
+        Telegram answers 403 for a chat the bot was blocked by, kicked from,
+        or whose owner deleted their account, and 400 "chat not found" once the
+        chat itself is gone.  Retrying any of those is wasted forever, unlike a
+        timeout or a 5xx, so they are the cases worth telling apart.
+        """
+
+        text = self.description.lower()
+        if self.status_code == 403:
+            return True
+        if any(marker in text for marker in UNRECOVERABLE_CHAT_MARKERS):
+            return True
+        return False
 
 
 def _parse_bool(value: str, *, name: str) -> bool:
@@ -261,6 +307,8 @@ class Config:
     subscriptions_enabled: bool
     scan_mode: str
     booking_close_margin_minutes: int
+    deferred_recheck_cycles: int
+    pending_delivery_max_attempts: int
     cursor_probe_days: int
     cursor_expansion_days: int
     full_scan_every_cycles: int
@@ -427,6 +475,18 @@ class Config:
                 name="BOOKING_CLOSE_MARGIN_MINUTES",
                 minimum=0,
                 maximum=240,
+            ),
+            deferred_recheck_cycles=_parse_int(
+                value("DEFERRED_RECHECK_CYCLES", "5"),
+                name="DEFERRED_RECHECK_CYCLES",
+                minimum=1,
+                maximum=60,
+            ),
+            pending_delivery_max_attempts=_parse_int(
+                value("PENDING_DELIVERY_MAX_ATTEMPTS", "30"),
+                name="PENDING_DELIVERY_MAX_ATTEMPTS",
+                minimum=1,
+                maximum=500,
             ),
             cursor_probe_days=_parse_int(
                 value("CURSOR_PROBE_DAYS", "3"),
@@ -791,8 +851,7 @@ class SeatSnapshot:
     """Seat totals observed for one screening."""
 
     total: int
-    general: int | None = None
-    accessible: int | None = None
+    usable: int | None = None
     mapped_total: int | None = None
     available_rows: tuple[str, ...] | None = None
 
@@ -800,45 +859,22 @@ class SeatSnapshot:
     def seat_map_complete(self) -> bool:
         """Whether the detail response can safely classify an alert.
 
-        Counts must agree with the schedule, and row labels are required when
-        at least one general seat remains so A-row-only availability can be
-        excluded without guessing.
+        Counts must agree with the schedule, and every saleable seat needs a
+        row label so A-row availability can be excluded without guessing.
         """
         return (
             self.total > 0
-            and self.general is not None
-            and self.accessible is not None
+            and self.usable is not None
             and self.mapped_total == self.total
-            and (self.general == 0 or self.available_rows is not None)
-        )
-
-    @property
-    def accessible_only(self) -> bool:
-        # Suppress only when the seat-map count exactly agrees with the total
-        # shown in CGV's schedule.  A partial/changed response must not hide an
-        # alert for a normal seat.
-        return (
-            self.general == 0
-            and self.accessible is not None
-            and self.accessible > 0
-            and self.mapped_total == self.total
+            and self.available_rows is not None
         )
 
     @property
     def row_a_only(self) -> bool:
-        # As with accessible-only detection, require a complete seat map before
-        # suppressing an alert. Missing row labels or a count mismatch leave the
-        # alert enabled so an incomplete response cannot hide a useful seat.
-        return (
-            self.total > 0
-            and self.mapped_total == self.total
-            and self.available_rows == ("A",)
-        )
+        return self.seat_map_complete and self.usable == 0
 
     @property
     def suppression_reason(self) -> str | None:
-        if self.accessible_only:
-            return "잔여 좌석이 장애인석뿐입니다."
         if self.row_a_only:
             return "잔여 좌석이 모두 A열입니다."
         return None
@@ -875,11 +911,7 @@ def _normalize_seat_row(value: Any) -> str:
 
 
 def extract_seat_snapshot(payload: Any, *, scheduled_remaining: int) -> SeatSnapshot:
-    """Count anonymously viewable seats using CGV's own seat-map codes.
-
-    CGV's booking UI treats ``seatStusCd=00`` as available and
-    ``seatSalfrmCd=04`` as an accessible/preferential seat.
-    """
+    """Count saleable non-A-row seats from CGV's anonymous seat map."""
 
     seats: dict[str, Mapping[str, Any]] = {}
     for mapping, _context in _walk_mappings(payload):
@@ -899,8 +931,8 @@ def extract_seat_snapshot(payload: Any, *, scheduled_remaining: int) -> SeatSnap
     if not seats:
         return SeatSnapshot(total=scheduled_remaining)
 
-    general = 0
-    accessible = 0
+    usable = 0
+    mapped_total = 0
     available_rows: set[str] = set()
     row_labels_complete = True
     for seat in seats.values():
@@ -911,21 +943,18 @@ def extract_seat_snapshot(payload: Any, *, scheduled_remaining: int) -> SeatSnap
         disabled = str(_direct_value(seat, {"isdisabled"}) or "").strip().lower()
         if disabled in {"1", "true", "y", "yes"}:
             continue
+        mapped_total += 1
         seat_row = _normalize_seat_row(_direct_value(seat, {"seatrownm"}))
         if seat_row:
             available_rows.add(seat_row)
+            if seat_row != "A":
+                usable += 1
         else:
             row_labels_complete = False
-        if str(_direct_value(seat, {"seatsalfrmcd"}) or "").strip() == "04":
-            accessible += 1
-        else:
-            general += 1
 
-    mapped_total = general + accessible
     return SeatSnapshot(
         total=scheduled_remaining,
-        general=general,
-        accessible=accessible,
+        usable=usable if row_labels_complete else None,
         mapped_total=mapped_total,
         available_rows=(
             tuple(sorted(available_rows))
@@ -941,47 +970,115 @@ class CgvClient:
     def __init__(self, config: Config):
         self.config = config
         self.ssl_context = ssl.create_default_context()
+        self._connections: dict[
+            tuple[str, str, int | None], http.client.HTTPConnection
+        ] = {}
 
-    def _get_json(self, url: str, *, referer: str) -> Any:
-        request = urllib.request.Request(
-            url,
-            method="GET",
-            headers={
-                "Accept": "application/json",
-                "Accept-Language": "ko-KR",
-                "Cache-Control": "no-cache",
-                "Pragma": "no-cache",
-                "Referer": referer,
-                "User-Agent": USER_AGENT,
-            },
-        )
+    def _connection_key(self, url: str) -> tuple[str, str, int | None]:
+        parsed = urllib.parse.urlsplit(url)
+        if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+            raise FetchError("CGV API 주소 형식이 올바르지 않습니다.")
+        return parsed.scheme, parsed.hostname, parsed.port
 
-        try:
-            with urllib.request.urlopen(
-                request,
+    def _connection_for(self, url: str) -> http.client.HTTPConnection:
+        key = self._connection_key(url)
+        connection = self._connections.get(key)
+        if connection is not None:
+            return connection
+        scheme, hostname, port = key
+        if scheme == "https":
+            connection = http.client.HTTPSConnection(
+                hostname,
+                port=port,
                 timeout=self.config.request_timeout_seconds,
                 context=self.ssl_context,
-            ) as response:
-                status = getattr(response, "status", 200)
-                body = response.read(5_000_000)
-                content_type = response.headers.get("Content-Type", "")
-        except urllib.error.HTTPError as exc:
-            body = exc.read(30_000).decode("utf-8", errors="replace")
-            if exc.code == 403 and (
-                "비정상적으로 CGV에 접속" in body
-                or "cloudflare" in body.lower()
+            )
+        else:
+            connection = http.client.HTTPConnection(
+                hostname,
+                port=port,
+                timeout=self.config.request_timeout_seconds,
+            )
+        self._connections[key] = connection
+        return connection
+
+    def _drop_connection(self, url: str) -> None:
+        connection = self._connections.pop(self._connection_key(url), None)
+        if connection is not None:
+            try:
+                connection.close()
+            except OSError:
+                pass
+
+    def _request(
+        self, url: str, *, headers: Mapping[str, str]
+    ) -> tuple[int, bytes, str, str]:
+        parsed = urllib.parse.urlsplit(url)
+        target = urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
+        last_error: Exception | None = None
+        for attempt in range(2):
+            connection = self._connection_for(url)
+            try:
+                connection.request("GET", target, headers=dict(headers))
+                response = connection.getresponse()
+                body = response.read(5_000_001)
+                status = response.status
+                content_type = response.getheader("Content-Type", "")
+                location = response.getheader("Location", "")
+                if response.getheader("Connection", "").lower() == "close":
+                    self._drop_connection(url)
+                return status, body, content_type, location
+            except (http.client.HTTPException, TimeoutError, OSError) as exc:
+                last_error = exc
+                self._drop_connection(url)
+                if attempt == 0:
+                    continue
+        assert last_error is not None
+        raise last_error
+
+    def _get_json(self, url: str, *, referer: str) -> Any:
+        headers = {
+            "Accept": "application/json",
+            "Accept-Language": "ko-KR",
+            "Cache-Control": "no-cache",
+            "Pragma": "no-cache",
+            "Referer": referer,
+            "User-Agent": USER_AGENT,
+        }
+
+        current_url = url
+        try:
+            for redirect_count in range(4):
+                status, body, content_type, location = self._request(
+                    current_url, headers=headers
+                )
+                if status not in {301, 302, 303, 307, 308}:
+                    break
+                if redirect_count == 3 or not location:
+                    raise FetchError("CGV API 주소 전환이 너무 많습니다.")
+                current_url = urllib.parse.urljoin(current_url, location)
+            else:  # pragma: no cover - the redirect guard above always exits.
+                raise FetchError("CGV API 주소 전환에 실패했습니다.")
+        except FetchError:
+            raise
+        except (http.client.HTTPException, TimeoutError, OSError) as exc:
+            reason_text = str(exc)
+            reason_text = re.sub(r"https?://\S+", "CGV 주소", reason_text)
+            raise FetchError(f"CGV 연결 실패: {reason_text[:180]}") from exc
+
+        if len(body) > 5_000_000:
+            self._drop_connection(current_url)
+            raise FetchError("CGV 응답 크기가 안전 제한을 초과했습니다.")
+        if status == 403:
+            error_body = body[:30_000].decode("utf-8", errors="replace")
+            if (
+                "비정상적으로 CGV에 접속" in error_body
+                or "cloudflare" in error_body.lower()
             ):
                 raise FetchError(
                     "CGV가 자동 조회를 차단했습니다(HTTP 403). "
                     "잠시 후 다시 시도하거나 네트워크를 바꿔 보세요."
-                ) from exc
-            raise FetchError(f"CGV 응답 오류: HTTP {exc.code}") from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            reason = getattr(exc, "reason", None)
-            reason_text = str(reason or exc)
-            reason_text = re.sub(r"https?://\S+", "CGV 주소", reason_text)
-            raise FetchError(f"CGV 연결 실패: {reason_text[:180]}") from exc
-
+                )
         if status != 200:
             raise FetchError(f"CGV 응답 오류: HTTP {status}")
         if "json" not in content_type.lower() and body.lstrip().startswith(b"<"):
@@ -1066,7 +1163,11 @@ class TelegramClient:
             except Exception:
                 pass
             suffix = f" - {detail}" if detail else ""
-            raise TelegramError(f"Telegram 응답 오류: HTTP {exc.code}{suffix}") from exc
+            raise TelegramError(
+                f"Telegram 응답 오류: HTTP {exc.code}{suffix}",
+                status_code=exc.code,
+                description=detail,
+            ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             reason = str(getattr(exc, "reason", None) or exc)
             reason = reason.replace(self.bot_token, "[숨김]")
@@ -1078,7 +1179,9 @@ class TelegramClient:
             raise TelegramError("Telegram 응답을 해석할 수 없습니다.") from exc
         if not parsed.get("ok"):
             description = str(parsed.get("description", "알 수 없는 오류"))[:180]
-            raise TelegramError(f"Telegram 전송 실패: {description}")
+            raise TelegramError(
+                f"Telegram 전송 실패: {description}", description=description
+            )
 
     def get_updates(self, *, offset: int) -> list[Mapping[str, Any]]:
         endpoint = f"https://api.telegram.org/bot{self.bot_token}/getUpdates"
@@ -1165,6 +1268,9 @@ class StateStore:
             "subscribers_initialized": False,
             "telegram_update_offset": 0,
             "frontier_date": "",
+            "failed_schedule_dates": {},
+            "deferred": {},
+            "pending_deliveries": {},
             "last_error_fingerprint": "",
             "last_error_notified_at": "",
         }
@@ -1185,6 +1291,12 @@ class StateStore:
                 raise RuntimeError(f"좌석 수 상태 파일 형식이 올바르지 않습니다: {self.path}")
             if not isinstance(loaded.get("subscribers", {}), dict):
                 raise RuntimeError(f"구독자 상태 파일 형식이 올바르지 않습니다: {self.path}")
+            if not isinstance(loaded.get("deferred", {}), dict):
+                raise RuntimeError(f"보류 상태 파일 형식이 올바르지 않습니다: {self.path}")
+            if not isinstance(loaded.get("failed_schedule_dates", {}), dict):
+                raise RuntimeError(f"일정 재조회 상태 파일 형식이 올바르지 않습니다: {self.path}")
+            if not isinstance(loaded.get("pending_deliveries", {}), dict):
+                raise RuntimeError(f"재전송 상태 파일 형식이 올바르지 않습니다: {self.path}")
             self.data.update(loaded)
             self.data["version"] = STATE_VERSION
             self.data.setdefault("seat_counts", {})
@@ -1192,6 +1304,9 @@ class StateStore:
             self.data.setdefault("subscribers_initialized", False)
             self.data.setdefault("telegram_update_offset", 0)
             self.data.setdefault("frontier_date", "")
+            self.data.setdefault("failed_schedule_dates", {})
+            self.data.setdefault("deferred", {})
+            self.data.setdefault("pending_deliveries", {})
 
     def was_notified(self, key: str) -> bool:
         with self._lock:
@@ -1219,7 +1334,12 @@ class StateStore:
         cutoff = today - dt.timedelta(days=STATE_RETENTION_DAYS)
         removed = 0
         with self._lock:
-            for bucket in ("notified", "seat_counts"):
+            for bucket in (
+                "notified",
+                "seat_counts",
+                "deferred",
+                "failed_schedule_dates",
+            ):
                 records = self.data.get(bucket)
                 if not isinstance(records, dict):
                     continue
@@ -1301,6 +1421,215 @@ class StateStore:
             updated["verified_seats_only"] = bool(value)
             self.data["subscribers"][str(chat_id)] = updated
             return True
+
+    def note_deferred(self, key: str, total: int, skips: int) -> bool:
+        """Remember that a showing could not be classified at this seat count.
+
+        CGV's seat map is readable or it is not; asking again sixty seconds
+        later almost never changes the answer, so record how many cycles to
+        coast before spending another request on it.
+        """
+
+        with self._lock:
+            bucket = self.data.setdefault("deferred", {})
+            record = {"total": int(total), "skips": max(0, int(skips))}
+            if bucket.get(key) == record:
+                return False
+            bucket[key] = record
+            return True
+
+    def clear_deferred(self, key: str) -> bool:
+        with self._lock:
+            bucket = self.data.setdefault("deferred", {})
+            return bucket.pop(key, None) is not None
+
+    def take_deferred_skip(self, key: str, remaining: int) -> bool:
+        """True when this cycle should coast instead of re-reading seat detail.
+
+        A changed seat count always earns a fresh look — something happened,
+        and the new count may well be classifiable.
+        """
+
+        with self._lock:
+            bucket = self.data.setdefault("deferred", {})
+            record = bucket.get(key)
+            if not isinstance(record, Mapping):
+                return False
+            if record.get("total") != remaining:
+                bucket.pop(key, None)
+                return False
+            skips = int(record.get("skips", 0))
+            if skips <= 0:
+                return False
+            bucket[key] = {"total": remaining, "skips": skips - 1}
+            return True
+
+    def queue_pending_delivery(self, chat_id: str, text: str, category: str) -> bool:
+        """Remember a failed Telegram delivery without duplicating the queue."""
+
+        key_source = f"{chat_id}\0{category}\0{text}"
+        key = hashlib.sha256(key_source.encode("utf-8")).hexdigest()
+        with self._lock:
+            bucket = self.data.setdefault("pending_deliveries", {})
+            if key in bucket:
+                return False
+            bucket[key] = {
+                "chat_id": str(chat_id),
+                "text": text,
+                "category": category,
+                "queued_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "attempts": 0,
+            }
+            return True
+
+    def drop_pending_for_chat(self, chat_id: str) -> int:
+        """Discard every queued retry aimed at one chat."""
+
+        target = str(chat_id)
+        with self._lock:
+            bucket = self.data.setdefault("pending_deliveries", {})
+            keys = [
+                key
+                for key, record in bucket.items()
+                if isinstance(record, Mapping) and record.get("chat_id") == target
+            ]
+            for key in keys:
+                bucket.pop(key, None)
+            return len(keys)
+
+    def note_delivery_attempt(self, key: str, max_attempts: int) -> bool:
+        """Count a failed retry; returns True once the entry is given up on."""
+
+        with self._lock:
+            bucket = self.data.setdefault("pending_deliveries", {})
+            record = bucket.get(key)
+            if not isinstance(record, Mapping):
+                return False
+            attempts = int(record.get("attempts", 0)) + 1
+            if attempts >= max_attempts:
+                bucket.pop(key, None)
+                return True
+            updated = dict(record)
+            updated["attempts"] = attempts
+            bucket[key] = updated
+            return False
+
+    def prune_pending_deliveries(self, now: dt.datetime) -> int:
+        """Drop queued retries older than the TTL, whatever their attempt count.
+
+        Attempts only tick when a retry actually runs, so a stalled watcher
+        could otherwise hold a queue entry indefinitely.
+        """
+
+        cutoff = now - dt.timedelta(hours=PENDING_DELIVERY_TTL_HOURS)
+        removed = 0
+        with self._lock:
+            bucket = self.data.setdefault("pending_deliveries", {})
+            for key in list(bucket):
+                record = bucket.get(key)
+                queued_at = None
+                if isinstance(record, Mapping):
+                    try:
+                        queued_at = dt.datetime.fromisoformat(
+                            str(record.get("queued_at", ""))
+                        )
+                    except ValueError:
+                        queued_at = None
+                if queued_at is None:
+                    # Unreadable timestamp: drop it rather than keep it forever.
+                    bucket.pop(key, None)
+                    removed += 1
+                    continue
+                if queued_at.tzinfo is None:
+                    queued_at = queued_at.replace(tzinfo=dt.timezone.utc)
+                if queued_at < cutoff:
+                    bucket.pop(key, None)
+                    removed += 1
+        return removed
+
+    def note_schedule_failure(self, show_date: dt.date) -> bool:
+        """Persist a failed or skipped date so the next cycle prioritizes it."""
+
+        date_text = show_date.isoformat()
+        with self._lock:
+            bucket = self.data.setdefault("failed_schedule_dates", {})
+            if date_text in bucket:
+                return False
+            bucket[date_text] = {
+                "date": date_text,
+                "failed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+            }
+            return True
+
+    def clear_schedule_failure(self, show_date: dt.date) -> bool:
+        with self._lock:
+            bucket = self.data.setdefault("failed_schedule_dates", {})
+            return bucket.pop(show_date.isoformat(), None) is not None
+
+    def failed_schedule_dates(self) -> tuple[dt.date, ...]:
+        with self._lock:
+            bucket = self.data.setdefault("failed_schedule_dates", {})
+            dates: list[dt.date] = []
+            for date_text in bucket:
+                try:
+                    dates.append(dt.date.fromisoformat(str(date_text)))
+                except ValueError:
+                    continue
+            return tuple(sorted(dates))
+
+    def pending_deliveries(self) -> tuple[tuple[str, dict[str, str]], ...]:
+        """Return a stable copy so Telegram calls happen outside the state lock."""
+
+        with self._lock:
+            records: list[tuple[str, dict[str, str]]] = []
+            for key, raw in self.data.setdefault("pending_deliveries", {}).items():
+                if not isinstance(raw, Mapping):
+                    continue
+                chat_id = raw.get("chat_id")
+                text = raw.get("text")
+                category = raw.get("category")
+                if all(
+                    isinstance(value, str) and value
+                    for value in (chat_id, text, category)
+                ):
+                    records.append(
+                        (
+                            str(key),
+                            {
+                                "chat_id": chat_id,
+                                "text": text,
+                                "category": category,
+                            },
+                        )
+                    )
+            return tuple(records)
+
+    def remove_pending_delivery(self, key: str) -> bool:
+        with self._lock:
+            bucket = self.data.setdefault("pending_deliveries", {})
+            return bucket.pop(str(key), None) is not None
+
+    def subscriber_breakdown(self) -> dict[str, Any]:
+        """Counts of who is subscribed and how they configured their alerts."""
+
+        with self._lock:
+            modes = {mode: 0 for mode in ALERT_MODES}
+            chat_types: dict[str, int] = {}
+            verified = 0
+            for chat_id, record in self.data["subscribers"].items():
+                modes[self.alert_mode(chat_id)] += 1
+                if self.verified_seats_only(chat_id):
+                    verified += 1
+                kind = ""
+                if isinstance(record, Mapping):
+                    kind = str(record.get("chat_type") or "")
+                chat_types[kind or "unknown"] = chat_types.get(kind or "unknown", 0) + 1
+            return {
+                "total": len(self.data["subscribers"]),
+                "modes": modes,
+                "verified_seats_only": verified,
+                "chat_types": chat_types,
+            }
 
     def subscriber_ids_for(self, category: str) -> tuple[str, ...]:
         """Subscribers who opted in to this alert category."""
@@ -1395,8 +1724,7 @@ class StateStore:
                 available_rows = tuple(raw_rows)
             return SeatSnapshot(
                 total=total,
-                general=_nonnegative_int(raw.get("general")),
-                accessible=_nonnegative_int(raw.get("accessible")),
+                usable=_nonnegative_int(raw.get("usable")),
                 mapped_total=_nonnegative_int(raw.get("mapped_total")),
                 available_rows=available_rows,
             )
@@ -1406,8 +1734,7 @@ class StateStore:
             self.data["seat_counts"][key] = {
                 "observed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
                 "total": snapshot.total,
-                "general": snapshot.general,
-                "accessible": snapshot.accessible,
+                "usable": snapshot.usable,
                 "mapped_total": snapshot.mapped_total,
                 "available_rows": (
                     list(snapshot.available_rows)
@@ -1482,7 +1809,7 @@ def _alert_session_line(
 ) -> str:
     line = f"• 상영 시작시간 {session.start_time} — {_seat_ratio(session)}"
     if seat_detail_unclassified:
-        line += " ⚠️ 좌석 종류 미확인 · 전체 잔여 수 기준"
+        line += " ⚠️ A열 여부 미확인 · 전체 잔여 수 기준"
     return line
 
 
@@ -1546,9 +1873,9 @@ def _seat_snapshot_changed(previous: SeatSnapshot, current: SeatSnapshot) -> boo
     if previous.total != current.total:
         return True
     if (
-        previous.general is not None
-        and current.general is not None
-        and previous.general != current.general
+        previous.usable is not None
+        and current.usable is not None
+        and previous.usable != current.usable
     ):
         return True
     return False
@@ -1573,12 +1900,10 @@ def seat_change_message(
             f"(이전 {_seat_ratio(session, remaining=previous.total)})"
         ),
     ]
-    if previous.general is not None and current.general is not None:
-        lines.append(f"일반 예매 가능: {previous.general}석 → {current.general}석")
-    if current.accessible is not None:
-        lines.append(f"장애인석: {current.accessible}석 (장애인석만 남으면 알림 제외)")
+    if previous.usable is not None and current.usable is not None:
+        lines.append(f"A열 제외 예매 가능: {previous.usable}석 → {current.usable}석")
     if current.uses_unclassified_fallback:
-        lines.append("⚠️ 좌석 종류 미확인 · 전체 잔여 수 기준 알림")
+        lines.append("⚠️ A열 여부 미확인 · 전체 잔여 수 기준 알림")
     lines.extend(["", f"예매 바로가기: {booking_url_for_session(session, config)}"])
     return "\n".join(lines)
 
@@ -1640,7 +1965,6 @@ class CycleResult:
     matching_sessions: int
     new_sessions: int
     seat_changes: int = 0
-    suppressed_accessible_only: int = 0
     suppressed_row_a_only: int = 0
     suppressed_sold_out: int = 0
     deferred_seat_details: int = 0
@@ -1652,6 +1976,7 @@ class CycleResult:
     requested_dates: int = 0
     full_scan: bool = True
     suppressed_closed: int = 0
+    deferred_rechecks_skipped: int = 0
 
 
 @dataclasses.dataclass(frozen=True)
@@ -1664,13 +1989,41 @@ class ScanPlan:
     # found there means a new booking opening.
     open_end: dt.date | None = None
     window_end: dt.date | None = None
+    probe_end: dt.date | None = None
 
-    def probe_hit(self, session_map: Mapping[tuple[str, str], BookingSession]) -> bool:
-        if self.open_end is None:
+    def probe_hit(self, latest_session_date: str) -> bool:
+        if self.open_end is None or not latest_session_date:
             return False
-        return any(
-            date_text > self.open_end.isoformat() for date_text, _ in session_map
-        )
+        return latest_session_date > self.open_end.isoformat()
+
+
+@dataclasses.dataclass
+class _CycleTally:
+    """Totals a cycle accumulates while walking the schedule date by date."""
+
+    successful_dates: int = 0
+    matching_sessions: int = 0
+    new_sessions: int = 0
+    seat_changes: int = 0
+    suppressed_row_a_only: int = 0
+    suppressed_sold_out: int = 0
+    suppressed_closed: int = 0
+    unclassified_fallback_alerts: int = 0
+    seat_detail_errors: int = 0
+    seat_detail_error_sample: str = ""
+    rate_limited_requests: int = 0
+    schedule_skipped_dates: int = 0
+    seat_detail_skipped: int = 0
+    deferred_rechecks_skipped: int = 0
+    rate_limited: bool = False
+    latest_session_date: str = ""
+    # A key can be deferred both as a new session and as a seat change; a set
+    # keeps the reported count to one per showing.
+    deferred_keys: set[str] = dataclasses.field(default_factory=set)
+    # One entry per showing, emitted as a single DEBUG line at the end of the
+    # cycle.  Only collected when DEBUG is on, so normal runs build nothing.
+    verdicts: list[str] = dataclasses.field(default_factory=list)
+    dirty: bool = False
 
 
 class Watcher:
@@ -1703,22 +2056,35 @@ class Watcher:
     def _plan_scan(self, today: dt.date) -> ScanPlan:
         """Choose the dates to request this cycle.
 
-        Full scans cover the whole window.  Cursor scans cover the open range
-        plus a short probe, which is contiguous because ``open_end`` is never
-        older than yesterday.
+        Dates just past the observed booking frontier come first because a hit
+        there is a new booking opening.  Already-open dates follow for seat
+        changes; a periodic full scan appends the rest of the window.
         """
 
         window = self.config.target_dates(today=today)
-        if not window or self.config.scan_mode == SCAN_MODE_FULL:
+        if not window:
             return ScanPlan(dates=tuple(window), full_scan=True)
+
+        retry_set = set(self.state.failed_schedule_dates())
+        retry_dates = [date for date in window if date in retry_set]
+
+        def ordered_unique(*groups: Sequence[dt.date]) -> tuple[dt.date, ...]:
+            seen: set[dt.date] = set()
+            ordered: list[dt.date] = []
+            for group in groups:
+                for date in group:
+                    if date not in seen:
+                        seen.add(date)
+                        ordered.append(date)
+            return tuple(ordered)
 
         frontier = self.state.frontier_date
         # No frontier yet (first run, or a wiped volume) means there is nothing
         # to probe past, so the window has to be swept once to establish one.
         if frontier is None:
-            return ScanPlan(dates=tuple(window), full_scan=True)
-        if self._cycle_index % self.config.full_scan_every_cycles == 0:
-            return ScanPlan(dates=tuple(window), full_scan=True)
+            return ScanPlan(
+                dates=ordered_unique(retry_dates, window), full_scan=True
+            )
 
         window_end = window[-1]
         # Yesterday as the floor keeps the probe anchored to today once every
@@ -1727,25 +2093,66 @@ class Watcher:
         probe_end = min(
             open_end + dt.timedelta(days=self.config.cursor_probe_days), window_end
         )
+        probe_dates = [date for date in window if open_end < date <= probe_end]
+        # After probing just beyond the booking frontier, check known-open dates
+        # from today forwards. Cancellation tickets matter most for screenings
+        # that are closest to starting.
+        open_dates = [date for date in window if date <= open_end]
+        remaining_dates = [date for date in window if date > probe_end]
+        full_scan = (
+            self.config.scan_mode == SCAN_MODE_FULL
+            or self._cycle_index % self.config.full_scan_every_cycles == 0
+        )
+        if full_scan:
+            return ScanPlan(
+                dates=ordered_unique(
+                    probe_dates, retry_dates, remaining_dates, open_dates
+                ),
+                full_scan=True,
+                probe_end=probe_end,
+            )
         return ScanPlan(
-            dates=tuple(date for date in window if date <= probe_end),
+            dates=ordered_unique(probe_dates, retry_dates, open_dates),
             full_scan=False,
             open_end=open_end,
             window_end=window_end,
+            probe_end=probe_end,
         )
 
-    def _expansion_dates(self, plan: ScanPlan) -> list[dt.date]:
-        if plan.open_end is None or plan.window_end is None or not plan.dates:
+    def _walk_new_range(
+        self,
+        plan: ScanPlan,
+        probe_dates: Sequence[dt.date],
+        errors: dict[dt.date, str],
+        tally: "_CycleTally",
+    ) -> list[dt.date]:
+        """Follow a newly opened range forward until a date has no showings.
+
+        Booking opens as a contiguous block, so the first empty date past the
+        probe marks where it ends. Walking one day at a time costs a couple of
+        requests for a short opening instead of sweeping three weeks of empty
+        dates, and it returns to today's cancellation tickets that much sooner.
+
+        The empty date is still requested — that request is how the end is
+        recognised — so the walk always overshoots by exactly one day.
+        """
+
+        if plan.window_end is None or not probe_dates:
             return []
-        expansion_end = min(
-            plan.open_end + dt.timedelta(days=self.config.cursor_expansion_days),
-            plan.window_end,
-        )
-        start = plan.dates[-1] + dt.timedelta(days=1)
-        return [
-            start + dt.timedelta(days=offset)
-            for offset in range((expansion_end - start).days + 1)
-        ]
+        walked: list[dt.date] = []
+        cursor = max(probe_dates) + dt.timedelta(days=1)
+        # Purely a backstop; the empty date normally ends the walk first.
+        limit = self.config.cursor_expansion_days
+        while cursor <= plan.window_end and len(walked) < limit:
+            if tally.rate_limited:
+                break
+            seen_before = tally.latest_session_date
+            self._scan_and_alert([cursor], errors, tally)
+            walked.append(cursor)
+            if tally.latest_session_date == seen_before:
+                break
+            cursor += dt.timedelta(days=1)
+        return walked
 
     def _fetch_schedules(
         self,
@@ -1855,24 +2262,168 @@ class Watcher:
         subscriber_ids = self.state.subscriber_ids_for(category)
         delivered = 0
         failed = 0
-        for chat_id in subscriber_ids:
+
+        def send(chat_id: str) -> tuple[str, TelegramError | None]:
             try:
                 self.telegram.send_message(text, chat_id=chat_id)
             except TelegramError as exc:
+                return chat_id, exc
+            return chat_id, None
+
+        results: list[tuple[str, TelegramError | None]] = []
+        if subscriber_ids:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(TELEGRAM_BROADCAST_WORKERS, len(subscriber_ids)),
+                thread_name_prefix="telegram-broadcast",
+            ) as executor:
+                results = list(executor.map(send, subscriber_ids))
+
+        for chat_id, error in results:
+            if error is not None:
                 failed += 1
-                self.logger.error("구독자 Telegram 전송 실패: %s", exc)
+                if error.recipient_gone:
+                    # Blocked or deleted chats never recover, and they cannot
+                    # send /stop to remove themselves, so drop them here.
+                    self._drop_unreachable_subscriber(chat_id, error)
+                else:
+                    self.state.queue_pending_delivery(chat_id, text, category)
+                    self.logger.error(
+                        "전송 실패(다음 주기 재시도): %s", error
+                    )
             else:
                 delivered += 1
         if not subscriber_ids:
             if self.state.subscriber_ids():
                 self.logger.info(
-                    "'%s' 알림을 받는 구독자가 없어 전송을 생략합니다.", category
+                    "전송 생략: '%s' 알림을 받는 구독자가 없습니다.", category
                 )
             else:
                 self.logger.warning(
-                    "등록된 Telegram 구독자가 없어 알림을 전송하지 않습니다."
+                    "전송 생략: 등록된 구독자가 없습니다."
                 )
         return delivered, failed, len(subscriber_ids)
+
+    def _drop_unreachable_subscriber(
+        self, chat_id: str, error: TelegramError
+    ) -> None:
+        """Unsubscribe a chat Telegram says can never be messaged again."""
+
+        removed = self.state.remove_subscriber(chat_id)
+        self.state.drop_pending_for_chat(chat_id)
+        if removed:
+            self.logger.warning(
+                "구독 해지: chat_id=%s 에 더 이상 보낼 수 없어 목록에서 제거했습니다. (%s)",
+                chat_id,
+                error,
+            )
+        self.state.save()
+
+    def _retry_pending_deliveries(
+        self,
+        pending: Sequence[tuple[str, Mapping[str, str]]] | None = None,
+    ) -> None:
+        """Retry only recipients who missed an earlier broadcast."""
+
+        if self.dry_run:
+            return
+        changed = False
+        eligible_records: list[tuple[str, Mapping[str, str]]] = []
+        for key, record in (
+            self.state.pending_deliveries() if pending is None else pending
+        ):
+            chat_id = record["chat_id"]
+            category = record["category"]
+            eligible = set(self.state.subscriber_ids_for(category))
+            if chat_id not in eligible:
+                changed = self.state.remove_pending_delivery(key) or changed
+                continue
+            eligible_records.append((key, record))
+
+        def resend(
+            item: tuple[str, Mapping[str, str]],
+        ) -> tuple[str, str, TelegramError | None]:
+            key, record = item
+            chat_id = record["chat_id"]
+            try:
+                self.telegram.send_message(record["text"], chat_id=chat_id)
+            except TelegramError as exc:
+                return key, chat_id, exc
+            return key, chat_id, None
+
+        results: list[tuple[str, str, TelegramError | None]] = []
+        if eligible_records:
+            with concurrent.futures.ThreadPoolExecutor(
+                max_workers=min(
+                    TELEGRAM_BROADCAST_WORKERS, len(eligible_records)
+                ),
+                thread_name_prefix="telegram-retry",
+            ) as executor:
+                results = list(executor.map(resend, eligible_records))
+
+        for key, chat_id, error in results:
+            if error is not None:
+                if error.recipient_gone:
+                    self._drop_unreachable_subscriber(chat_id, error)
+                    changed = True
+                    continue
+                if self.state.note_delivery_attempt(
+                    key, self.config.pending_delivery_max_attempts
+                ):
+                    changed = True
+                    self.logger.warning(
+                        "재전송 %d회 실패해 포기: chat_id=%s",
+                        self.config.pending_delivery_max_attempts,
+                        chat_id,
+                    )
+                else:
+                    changed = True
+                    self.logger.warning("재전송 실패: %s", error)
+                continue
+            changed = self.state.remove_pending_delivery(key) or changed
+            self.logger.info("재전송 성공: chat_id=%s", chat_id)
+        if changed:
+            self.state.save()
+
+    def _subscriber_stats_message(self) -> str:
+        """Operator-facing snapshot of the subscriber list."""
+
+        stats = self.state.subscriber_breakdown()
+        total = stats["total"]
+        lines = ["📊 구독 현황", f"전체 {total}명"]
+
+        chat_labels = {
+            "private": "개인",
+            "group": "그룹",
+            "supergroup": "그룹",
+            "channel": "채널",
+            "unknown": "미상",
+        }
+        grouped: dict[str, int] = {}
+        for kind, count in stats["chat_types"].items():
+            label = chat_labels.get(kind, kind)
+            grouped[label] = grouped.get(label, 0) + count
+        if grouped:
+            lines.append(
+                "채팅 유형: "
+                + ", ".join(
+                    f"{label} {count}명"
+                    for label, count in sorted(
+                        grouped.items(), key=lambda item: -item[1]
+                    )
+                )
+            )
+
+        lines.append("")
+        lines.append("알림 종류")
+        for mode in (ALERT_MODE_ALL, ALERT_MODE_OPEN_ONLY, ALERT_MODE_SEATS_ONLY):
+            lines.append(f"• {ALERT_MODE_LABELS[mode]} — {stats['modes'][mode]}명")
+
+        verified = stats["verified_seats_only"]
+        lines.append("")
+        lines.append("잔여 좌석 알림 범위")
+        lines.append(f"• {SEAT_INFO_LABELS[False]} — {total - verified}명")
+        lines.append(f"• {SEAT_INFO_LABELS[True]} — {verified}명")
+        return "\n".join(lines)
 
     def _handle_mode_command(
         self, chat_id: str, command: str, argument: str
@@ -2015,10 +2566,13 @@ class Watcher:
                     if added
                     else "✅ 이미 CGV 용산 IMAX 알림을 받고 있습니다."
                 )
+                # Lead with "nothing to configure".  Listing the settings here
+                # made a finished subscription read like an unfinished setup.
                 reply += (
-                    "\n\n예매 오픈과 좌석 수 변경을 알려드릴게요."
-                    f"\n\n{MODE_GUIDE}"
-                    "\n\n알림 해지: /stop\n구독 상태: /status"
+                    "\n\n따로 설정하실 것은 없습니다."
+                    "\n새 회차가 열리거나 잔여 좌석이 바뀌면 바로 알려드릴게요."
+                    "\n\n알림이 많다고 느껴지면 /mode 로 종류를 줄일 수 있어요."
+                    "\n자세한 설명 /desc · 해지 /stop"
                 )
             elif command in {"/stop", "/unsubscribe"}:
                 removed = self.state.remove_subscriber(chat_id)
@@ -2058,6 +2612,12 @@ class Watcher:
                     chat_id, command, argument
                 )
                 state_changed = state_changed or seat_info_changed
+            elif command in ADMIN_STATS_COMMANDS and chat_id == str(
+                self.config.telegram_chat_id
+            ):
+                # Anyone else falls through to the unknown-command reply, so the
+                # command is not advertised to subscribers at all.
+                reply = self._subscriber_stats_message()
             elif command == "/help":
                 reply = (
                     "🎬 CGV 용산 IMAX 알림 봇\n\n"
@@ -2068,7 +2628,9 @@ class Watcher:
                     "/seat - 잔여 좌석 알림 범위 선택\n"
                     "/desc - 봇 설명과 사용 방법\n"
                     "/coffee - 개발자에게 커피 후원\n"
-                    "/help - 사용법 보기"
+                    "/help - 사용법 보기\n\n"
+                    "/mode 와 /seat 은 선택 사항입니다.\n"
+                    "그대로 두시면 모든 알림을 받습니다."
                 )
             elif command in {"/desc", "/description"}:
                 reply = (
@@ -2078,19 +2640,19 @@ class Watcher:
                     "한국시간 기준 오늘부터 28일간의 상영 회차를 감시합니다.\n\n"
                     "🔔 알려드리는 내용\n"
                     "• 새 IMAX 상영 회차 예매 오픈\n"
-                    "• 잔여 좌석 또는 일반 예매 가능 좌석 변경\n"
+                    "• 잔여 좌석 또는 A열 제외 예매 가능 좌석 변경\n"
                     "• 상영일·시작시간·잔여좌석/총좌석·예매 링크\n\n"
                     "🚫 알림 제외\n"
-                    "• 장애인석만 남은 경우\n"
                     "• A열만 남은 경우\n"
                     "• 잔여 좌석이 0석인 경우\n\n"
-                    "🔧 알림 종류 선택\n"
+                    "🔧 알림 종류 선택 (선택 사항)\n"
+                    "그대로 두시면 아래 알림을 모두 받습니다.\n"
                     "• /mode_all — 신규 오픈 + 잔여 좌석 (기본)\n"
                     "• /mode_open — 신규 오픈만\n"
                     "• /mode_seats — 잔여 좌석만\n\n"
-                    "💺 잔여 좌석 알림 범위\n"
-                    "• /seat_all — 좌석 종류 미확인 알림도 받기 (기본)\n"
-                    "• /seat_verified — 일반 좌석이 확인된 알림만 받기\n\n"
+                    "💺 잔여 좌석 알림 범위 (선택 사항)\n"
+                    "• /seat_all — A열 여부 미확인 알림도 받기 (기본)\n"
+                    "• /seat_verified — A열 제외 좌석이 확인된 알림만 받기\n\n"
                     "📌 사용 방법\n"
                     "1. /start — 알림 구독\n"
                     "2. 알림이 오면 예매 바로가기 링크 열기\n"
@@ -2127,64 +2689,160 @@ class Watcher:
                 len(self.state.subscriber_ids()),
             )
 
-    def run_cycle(self) -> CycleResult:
-        today = self.config.local_today()
-        plan = self._plan_scan(today)
-        dates = list(plan.dates)
-        pruned_records = 0 if self.dry_run else self.state.prune_expired(today)
-        if pruned_records:
-            self.logger.info(
-                "지난 상영일 상태 기록 %d개를 정리했습니다.", pruned_records
+    def _record_verdicts(
+        self,
+        tally: "_CycleTally",
+        sessions: Sequence[BookingSession],
+        verdicts: Mapping[str, str],
+        session_keys: Mapping[BookingSession, str],
+        snapshots: Mapping[str, SeatSnapshot],
+    ) -> None:
+        """Note what happened to each showing, for the end-of-cycle DEBUG line."""
+
+        if not self.logger.isEnabledFor(logging.DEBUG):
+            return
+        for session in sessions:
+            key = session_keys[session]
+            snapshot = snapshots.get(key)
+            remaining = snapshot.total if snapshot else session.remaining_seats
+            tally.verdicts.append(
+                f"{session.date[5:]} {session.start_time} "
+                f"{remaining if remaining is not None else '?'}"
+                f"/{session.total_seats or '?'} "
+                f"{verdicts.get(key, '변화없음')}"
             )
-        payloads: dict[dt.date, Any] = {}
-        errors: dict[dt.date, str] = {}
 
-        rate_limit_detected, schedule_skipped_dates = self._fetch_schedules(
-            dates, payloads, errors
-        )
-        session_map = self._extract_sessions(payloads)
+    def _flush_state(self, tally: "_CycleTally") -> None:
+        """Persist as soon as a date is done, not once the whole cycle is.
 
-        # The probe found a session past the frontier, so a new booking opening
-        # started.  Widen the scan now to find where the newly opened range
-        # ends, instead of creeping forward a few days per cycle.
-        if (
-            not plan.full_scan
-            and not rate_limit_detected
-            and plan.probe_hit(session_map)
-        ):
-            expansion = self._expansion_dates(plan)
-            if expansion:
+        Alerts now go out mid-scan, so a crash between sending and saving
+        would resend them on the next cycle.  Saving per date keeps that
+        window to one date's worth of work.
+        """
+
+        if tally.dirty and not self.dry_run:
+            self.state.save()
+            tally.dirty = False
+
+    def _scan_and_alert(
+        self,
+        dates: Sequence[dt.date],
+        errors: dict[dt.date, str],
+        tally: "_CycleTally",
+    ) -> None:
+        """Finish each date completely before moving to the next.
+
+        Probe dates just beyond the booking frontier are still requested first,
+        so a new opening is discovered before anything else runs. After that,
+        each date is closed out where it is read — schedule, seat detail, alert,
+        save — because a cancellation ticket is worth little by the time the
+        rest of the window has been swept.
+        """
+
+        for index, show_date in enumerate(dates):
+            if tally.rate_limited:
+                skipped_dates = dates[index:]
+                tally.schedule_skipped_dates += len(skipped_dates)
+                if not self.dry_run:
+                    for skipped_date in skipped_dates:
+                        tally.dirty = (
+                            self.state.note_schedule_failure(skipped_date)
+                            or tally.dirty
+                        )
+                    self._flush_state(tally)
+                break
+
+            payload = None
+            self._wait_for_cgv_request_slot()
+            try:
+                payload = self.cgv.fetch_date(show_date)
+            except FetchError as exc:
+                message = str(exc)
+                errors[show_date] = message
+                if not self.dry_run:
+                    tally.dirty = (
+                        self.state.note_schedule_failure(show_date) or tally.dirty
+                    )
+                if "HTTP 429" in message:
+                    # The guard at the top of the next iteration is what counts
+                    # the skipped dates; adding them here too would double them.
+                    tally.rate_limited = True
+                    tally.rate_limited_requests += 1
+                    self.logger.warning(
+                        "CGV HTTP 429 감지: 남은 일정 조회 %d일을 즉시 생략합니다.",
+                        len(dates) - index - 1,
+                    )
+            except Exception as exc:  # Keep a single malformed date from stopping the watcher.
+                errors[show_date] = f"예상하지 못한 조회 오류: {type(exc).__name__}"
+                if not self.dry_run:
+                    tally.dirty = (
+                        self.state.note_schedule_failure(show_date) or tally.dirty
+                    )
+            finally:
+                self._mark_cgv_request_finished()
+
+            if payload is None:
+                self._flush_state(tally)
+                continue
+            if not self.dry_run and self.state.clear_schedule_failure(show_date):
+                tally.dirty = True
+            tally.successful_dates += 1
+
+            session_map = self._extract_sessions({show_date: payload})
+            for date_text, _start_time in session_map:
+                if date_text > tally.latest_session_date:
+                    tally.latest_session_date = date_text
+
+            sessions, closed_sessions = self._split_closed_sessions(
+                sorted(session_map.values())
+            )
+            if closed_sessions:
+                tally.suppressed_closed += len(closed_sessions)
+                closed_keys = {
+                    session: f"closed:{index}"
+                    for index, session in enumerate(closed_sessions)
+                }
+                self._record_verdicts(
+                    tally,
+                    closed_sessions,
+                    {key: "제외·예매 마감" for key in closed_keys.values()},
+                    closed_keys,
+                    {},
+                )
                 self.logger.info(
-                    "예매 오픈 감지: %s까지 확장 조회합니다(%d일).",
-                    expansion[-1].isoformat(),
-                    len(expansion),
+                    "제외: %s 상영이 시작돼 예매가 마감된 회차 %d개",
+                    show_date.isoformat(),
+                    len(closed_sessions),
                 )
-                expansion_limited, expansion_skipped = self._fetch_schedules(
-                    expansion, payloads, errors
-                )
-                rate_limit_detected = rate_limit_detected or expansion_limited
-                schedule_skipped_dates += expansion_skipped
-                dates.extend(expansion)
-                session_map = self._extract_sessions(payloads)
+            tally.matching_sessions += len(sessions)
+            if sessions:
+                new_sessions = [
+                    session
+                    for session in sessions
+                    if not self.state.was_notified(
+                        session.notification_key(
+                            site_no=self.config.site_no,
+                            movie_no=self.config.movie_no,
+                        )
+                    )
+                ]
+                existing_sessions = [
+                    session for session in sessions if session not in new_sessions
+                ]
+                if new_sessions:
+                    self._alert_for_sessions(new_sessions, tally)
+                    # Persist open alerts before spending time on cancellation
+                    # tickets, both for priority and crash-safe de-duplication.
+                    self._flush_state(tally)
+                if existing_sessions:
+                    self._alert_for_sessions(existing_sessions, tally)
+            self._flush_state(tally)
 
-        frontier_advanced = self._advance_frontier(session_map)
-        self._cycle_index += 1
-        self.logger.info(
-            "조회 범위: %s 모드, %d일 요청 (%s~%s)",
-            "전체" if plan.full_scan else "커서",
-            len(dates),
-            dates[0].isoformat() if dates else "-",
-            dates[-1].isoformat() if dates else "-",
-        )
+    def _alert_for_sessions(
+        self, sessions: Sequence[BookingSession], tally: "_CycleTally"
+    ) -> None:
+        """Read seat detail for one date's sessions and send what qualifies."""
 
-        sessions, closed_sessions = self._split_closed_sessions(
-            sorted(session_map.values())
-        )
-        if closed_sessions:
-            self.logger.info(
-                "알림 제외: 상영이 시작돼 예매가 마감된 회차 %d개",
-                len(closed_sessions),
-            )
         session_keys = {
             session: session.notification_key(
                 site_no=self.config.site_no, movie_no=self.config.movie_no
@@ -2198,8 +2856,8 @@ class Watcher:
             key: self.state.seat_snapshot(key) for key in session_keys.values()
         }
 
+        verdicts: dict[str, str] = {}
         snapshots: dict[str, SeatSnapshot] = {}
-        seat_detail_errors: dict[str, str] = {}
         seat_candidates: list[BookingSession] = []
         for session in sessions:
             key = session_keys[session]
@@ -2219,6 +2877,21 @@ class Watcher:
                     and not previous.seat_map_complete
                 )
             )
+            # Only showings already announced may coast.  One we have never
+            # alerted on still owes the subscriber a booking-open message, so
+            # it keeps asking every cycle until the seat map can be read.
+            if (
+                needs_detail
+                and key in previously_notified
+                and not self.dry_run
+                and self.state.take_deferred_skip(key, remaining)
+            ):
+                # Leaving the snapshot unset keeps the showing classified as
+                # deferred downstream, exactly as a fresh unreadable map would.
+                tally.deferred_keys.add(key)
+                tally.deferred_rechecks_skipped += 1
+                tally.dirty = True
+                continue
             if needs_detail:
                 seat_candidates.append(session)
             else:
@@ -2227,9 +2900,8 @@ class Watcher:
                 # minute, which can trigger CGV's HTTP 429 rate limit.
                 snapshots[key] = previous
 
-        seat_detail_skipped = 0
-        if rate_limit_detected:
-            seat_detail_skipped = len(seat_candidates)
+        if tally.rate_limited:
+            tally.seat_detail_skipped += len(seat_candidates)
             for session in seat_candidates:
                 snapshots[session_keys[session]] = SeatSnapshot(
                     total=session.remaining_seats or 0
@@ -2242,26 +2914,32 @@ class Watcher:
                     snapshots[key] = self.cgv.fetch_seat_snapshot(session)
                 except FetchError as exc:
                     message = str(exc)
-                    seat_detail_errors[key] = message
+                    tally.seat_detail_errors += 1
+                    tally.seat_detail_error_sample = (
+                        tally.seat_detail_error_sample or message
+                    )
                     snapshots[key] = SeatSnapshot(
                         total=session.remaining_seats or 0
                     )
                     if "HTTP 429" in message:
-                        rate_limit_detected = True
+                        tally.rate_limited = True
+                        tally.rate_limited_requests += 1
                         remaining_sessions = seat_candidates[index + 1 :]
-                        seat_detail_skipped = len(remaining_sessions)
+                        tally.seat_detail_skipped += len(remaining_sessions)
                         for skipped_session in remaining_sessions:
                             snapshots[session_keys[skipped_session]] = SeatSnapshot(
                                 total=skipped_session.remaining_seats or 0
                             )
                         self.logger.warning(
                             "CGV HTTP 429 감지: 남은 좌석 상세 조회 %d개를 즉시 생략합니다.",
-                            seat_detail_skipped,
+                            len(remaining_sessions),
                         )
                         break
                 except Exception as exc:
-                    seat_detail_errors[key] = (
-                        f"예상하지 못한 좌석 조회 오류: {type(exc).__name__}"
+                    tally.seat_detail_errors += 1
+                    tally.seat_detail_error_sample = (
+                        tally.seat_detail_error_sample
+                        or f"예상하지 못한 좌석 조회 오류: {type(exc).__name__}"
                     )
                     snapshots[key] = SeatSnapshot(
                         total=session.remaining_seats or 0
@@ -2269,25 +2947,33 @@ class Watcher:
                 finally:
                     self._mark_cgv_request_finished()
 
-        if seat_detail_errors:
-            self.logger.warning(
-                "좌석 상세 조회 오류 %d개: %s "
-                "(6석 이하는 보류, 7석 이상은 전체 잔여 수 기준 알림)",
-                len(seat_detail_errors),
-                next(iter(seat_detail_errors.values())),
-            )
-
-        rate_limited_requests = sum(
-            "HTTP 429" in message
-            for message in (*errors.values(), *seat_detail_errors.values())
-        )
+        if not self.dry_run:
+            for session in seat_candidates:
+                key = session_keys[session]
+                snapshot = snapshots.get(key)
+                if snapshot is None:
+                    continue
+                unresolved = (
+                    key in previously_notified
+                    and snapshot.total > 0
+                    and not snapshot.should_suppress
+                    and not snapshot.alertable
+                )
+                changed = (
+                    self.state.note_deferred(
+                        key,
+                        snapshot.total,
+                        self.config.deferred_recheck_cycles - 1,
+                    )
+                    if unresolved
+                    else self.state.clear_deferred(key)
+                )
+                tally.dirty = tally.dirty or changed
 
         detected_new_sessions = [
             session
             for session in sessions
-            if not self.state.was_notified(
-                session_keys[session]
-            )
+            if session_keys[session] not in previously_notified
         ]
         sold_out_new_sessions = [
             session
@@ -2319,44 +3005,43 @@ class Watcher:
             and snapshots[session_keys[session]].alertable
         ]
 
-        state_changed = bool(pruned_records) or (
-            frontier_advanced and not self.dry_run
-        )
-        suppressed_sold_out = len(sold_out_new_sessions)
-        deferred_seat_detail_keys = {
+        for session in sold_out_new_sessions:
+            verdicts[session_keys[session]] = "제외·매진"
+        for session in suppressed_new_sessions:
+            verdicts[session_keys[session]] = "제외·A열만"
+        for session in deferred_new_sessions:
+            verdicts[session_keys[session]] = "보류·A열 여부 미확인"
+
+        tally.suppressed_sold_out += len(sold_out_new_sessions)
+        tally.deferred_keys.update(
             session_keys[session] for session in deferred_new_sessions
-        }
+        )
         unclassified_new_keys = {
             session_keys[session]
             for session in new_sessions
             if snapshots[session_keys[session]].uses_unclassified_fallback
         }
-        unclassified_fallback_alerts = len(unclassified_new_keys)
-        suppressed_accessible_only = sum(
-            snapshots[session_keys[session]].accessible_only
-            for session in suppressed_new_sessions
-        )
-        suppressed_row_a_only = sum(
+        tally.unclassified_fallback_alerts += len(unclassified_new_keys)
+        tally.suppressed_row_a_only += sum(
             snapshots[session_keys[session]].row_a_only
-            and not snapshots[session_keys[session]].accessible_only
             for session in suppressed_new_sessions
         )
         for session in suppressed_new_sessions:
             snapshot = snapshots[session_keys[session]]
             self.logger.info(
-                "알림 제외: %s %s",
+                "제외: %s %s",
                 _session_line(session),
                 snapshot.suppression_reason,
             )
 
         if sold_out_new_sessions:
             self.logger.info(
-                "알림 제외: 잔여 0석인 신규 회차 %d개",
+                "제외: 잔여 0석인 신규 회차 %d개",
                 len(sold_out_new_sessions),
             )
         if deferred_new_sessions:
             self.logger.info(
-                "알림 보류: 좌석 종류 판별 실패 후 잔여 6석 이하인 신규 회차 %d개",
+                "보류: A열 여부 판별 실패 후 잔여 6석 이하인 신규 회차 %d개",
                 len(deferred_new_sessions),
             )
 
@@ -2365,6 +3050,7 @@ class Watcher:
                 self.logger.info("드라이런: 새 회차 %d개(메시지/상태 저장 생략)", len(new_sessions))
                 for session in new_sessions:
                     self.logger.info("드라이런 회차: %s", _session_line(session))
+                tally.new_sessions += len(new_sessions)
             else:
                 for text, chunk_sessions in message_chunks(
                     new_sessions,
@@ -2374,22 +3060,18 @@ class Watcher:
                     delivered, failed, total = self._broadcast_message(
                         text, category=ALERT_OPEN
                     )
-                    if total and not delivered:
-                        break
                     for session in chunk_sessions:
-                        key = session.notification_key(
-                            site_no=self.config.site_no, movie_no=self.config.movie_no
-                        )
-                        self.state.mark_notified(key, session)
-                        state_changed = True
+                        self.state.mark_notified(session_keys[session], session)
+                        verdicts[session_keys[session]] = "발송·예매 오픈"
+                        tally.dirty = True
+                    tally.new_sessions += len(chunk_sessions)
                     self.logger.info(
-                        "Telegram 신규 회차 알림 %d개 전송: 성공 %d명, 실패 %d명",
+                        "전송: 신규 회차 알림 %d개, 성공 %d명, 실패 %d명",
                         len(chunk_sessions),
                         delivered,
                         failed,
                     )
 
-        seat_changes = 0
         for session in sessions:
             key = session_keys[session]
             current = snapshots.get(key)
@@ -2397,43 +3079,44 @@ class Watcher:
                 continue
             previous = previous_snapshots.get(key)
             if previous is None:
+                verdicts.setdefault(key, "첫 관측·기록만")
                 if not self.dry_run:
                     self.state.set_seat_snapshot(key, current)
-                    state_changed = True
+                    tally.dirty = True
                 continue
             if not _seat_snapshot_changed(previous, current):
                 continue
 
             if current.total == 0:
-                suppressed_sold_out += 1
+                verdicts[key] = "제외·매진"
+                tally.suppressed_sold_out += 1
                 self.logger.info(
-                    "좌석 변경 알림 제외: %s 잔여 좌석이 0석입니다.",
+                    "제외: %s 잔여 좌석이 0석입니다.",
                     _session_line(session),
                 )
                 if not self.dry_run:
                     self.state.set_seat_snapshot(key, current)
-                    state_changed = True
+                    tally.dirty = True
                 continue
 
             if current.should_suppress:
-                if current.accessible_only:
-                    suppressed_accessible_only += 1
-                elif current.row_a_only:
-                    suppressed_row_a_only += 1
+                verdicts[key] = "제외·A열만"
+                tally.suppressed_row_a_only += 1
                 self.logger.info(
-                    "좌석 변경 알림 제외: %s %s",
+                    "제외: %s %s",
                     _session_line(session),
                     current.suppression_reason,
                 )
                 if not self.dry_run:
                     self.state.set_seat_snapshot(key, current)
-                    state_changed = True
+                    tally.dirty = True
                 continue
 
             if not current.alertable:
-                deferred_seat_detail_keys.add(key)
+                verdicts[key] = "보류·A열 여부 미확인"
+                tally.deferred_keys.add(key)
                 self.logger.info(
-                    "좌석 변경 알림 보류: %s 좌석 종류 판별 실패 후 잔여 6석 이하입니다.",
+                    "보류: %s A열 여부 판별 실패 후 잔여 6석 이하입니다.",
                     _session_line(session),
                 )
                 continue
@@ -2442,19 +3125,20 @@ class Watcher:
             # alert above.  Do not send a second seat-change message for the same
             # observation.
             if key not in previously_notified:
+                verdicts.setdefault(key, "오픈 알림으로 갈음")
                 if not self.dry_run:
                     self.state.set_seat_snapshot(key, current)
-                    state_changed = True
+                    tally.dirty = True
                 continue
 
             if current.uses_unclassified_fallback:
-                unclassified_fallback_alerts += 1
+                tally.unclassified_fallback_alerts += 1
                 self.logger.info(
-                    "좌석 종류 미확인 알림 허용: %s 잔여 7석 이상입니다.",
+                    "A열 여부 미확인 알림 허용: %s 잔여 7석 이상입니다.",
                     _session_line(session),
                 )
 
-            seat_changes += 1
+            tally.seat_changes += 1
             if self.dry_run:
                 self.logger.info(
                     "드라이런 좌석 변경: %s (%d석 -> %d석)",
@@ -2471,11 +3155,12 @@ class Watcher:
                     else ALERT_SEATS
                 ),
             )
-            if delivered or total == 0:
+            if delivered or failed or total == 0:
                 self.state.set_seat_snapshot(key, current)
-                state_changed = True
+                verdicts[key] = f"발송·좌석 변경 {previous.total}→{current.total}"
+                tally.dirty = True
                 self.logger.info(
-                    "Telegram 좌석 변경 알림 전송: %s (%d석 -> %d석), "
+                    "전송: 좌석 변경 %s (%d석 -> %d석), "
                     "성공 %d명, 실패 %d명",
                     _session_line(session),
                     previous.total,
@@ -2483,6 +3168,89 @@ class Watcher:
                     delivered,
                     failed,
                 )
+
+        self._record_verdicts(tally, sessions, verdicts, session_keys, snapshots)
+
+    def run_cycle(self) -> CycleResult:
+        # Snapshot before sending anything this cycle. A fresh failure should
+        # wait until the next cycle instead of being retried immediately.
+        pending_retries = self.state.pending_deliveries()
+        today = self.config.local_today()
+        plan = self._plan_scan(today)
+        dates = list(plan.dates)
+        tally = _CycleTally()
+        pruned_records = 0 if self.dry_run else self.state.prune_expired(today)
+        if pruned_records:
+            self.logger.info(
+                "지난 상영일 상태 기록 %d개를 정리했습니다.", pruned_records
+            )
+            tally.dirty = True
+        if not self.dry_run:
+            stale_retries = self.state.prune_pending_deliveries(
+                self.config.local_now()
+            )
+            if stale_retries:
+                self.logger.info(
+                    "재전송 대기 %d건이 %d시간을 넘겨 정리했습니다.",
+                    stale_retries,
+                    PENDING_DELIVERY_TTL_HOURS,
+                )
+                tally.dirty = True
+        errors: dict[dt.date, str] = {}
+
+        # Cycles run back to back, so without a separator the log reads as one
+        # unbroken stream and it is hard to tell where a cycle began.
+        self.logger.info(CYCLE_SEPARATOR)
+        self.logger.info(
+            # The frontier is logged here rather than only when it advances:
+            # in steady state it never moves, so it was invisible exactly when
+            # someone wants to know how far booking currently reaches.
+            "조회 시작: %s 모드, %d일 (%s~%s), 예매 열린 마지막 날 %s",
+            "전체" if plan.full_scan else "커서",
+            len(dates),
+            min(dates).isoformat() if dates else "-",
+            max(dates).isoformat() if dates else "-",
+            frontier.isoformat() if (frontier := self.state.frontier_date) else "미관측",
+        )
+        if not plan.full_scan and plan.open_end is not None:
+            probe_dates = [date for date in dates if date > plan.open_end]
+            open_dates = [date for date in dates if date <= plan.open_end]
+            self._scan_and_alert(probe_dates, errors, tally)
+
+            # Expand immediately after a probe hit, before spending any time on
+            # cancellation-ticket changes in the already-open range.
+            if not tally.rate_limited and plan.probe_hit(tally.latest_session_date):
+                walked = self._walk_new_range(plan, probe_dates, errors, tally)
+                if walked:
+                    self.logger.info(
+                        "예매 오픈 감지: %s까지 이어서 조회했습니다(%d일).",
+                        walked[-1].isoformat(),
+                        len(walked),
+                    )
+                    dates.extend(walked)
+            # Calling this even after a 429 lets _scan_and_alert account for
+            # every known-open date skipped by the rate-limit stop.
+            self._scan_and_alert(open_dates, errors, tally)
+        else:
+            self._scan_and_alert(dates, errors, tally)
+
+        if tally.latest_session_date:
+            try:
+                observed = dt.date.fromisoformat(tally.latest_session_date)
+            except ValueError:
+                observed = None
+            if observed is not None and self.state.advance_frontier(observed):
+                self.logger.info("예매 오픈 관측 최대 상영일: %s", observed.isoformat())
+                tally.dirty = tally.dirty or not self.dry_run
+        self._cycle_index += 1
+
+        if tally.seat_detail_errors:
+            self.logger.warning(
+                "좌석 상세 조회 오류 %d개: %s "
+                "(6석 이하는 보류, 7석 이상은 전체 잔여 수 기준 알림)",
+                tally.seat_detail_errors,
+                tally.seat_detail_error_sample,
+            )
 
         if errors:
             unique_errors = sorted(set(errors.values()))
@@ -2510,8 +3278,8 @@ class Watcher:
                     f"{status_word} 날짜 조회에 실패했습니다 ({len(errors)}/{len(dates)}일).\n"
                     f"원인: {unique_errors[0]}\n"
                     + (
-                        f"요청 제한으로 남은 {schedule_skipped_dates}일 조회를 생략했습니다.\n"
-                        if schedule_skipped_dates
+                        f"요청 제한으로 남은 {tally.schedule_skipped_dates}일 조회를 생략했습니다.\n"
+                        if tally.schedule_skipped_dates
                         else ""
                     )
                     + "감시기는 계속 실행되며 자동 대기 후 다시 시도합니다."
@@ -2519,54 +3287,64 @@ class Watcher:
                 delivered, _failed, total = self._broadcast_message(
                     error_text, category=ALERT_SYSTEM
                 )
-                if delivered or total == 0:
+                if delivered or _failed or total == 0:
                     self.state.mark_error_notified(fingerprint)
-                    state_changed = True
+                    tally.dirty = True
         elif self.state.clear_error():
-            state_changed = True
+            tally.dirty = True
 
-        if state_changed:
-            self.state.save()
+        self._flush_state(tally)
+        # Old Telegram failures must never hold up this cycle's highest-priority
+        # work: discovering and announcing a newly opened showing.
+        self._retry_pending_deliveries(pending_retries)
+
+        if tally.verdicts:
+            self.logger.debug(
+                "회차 판정 %d건 | %s",
+                len(tally.verdicts),
+                " | ".join(tally.verdicts),
+            )
 
         self.logger.info(
             "조회 완료: 성공 %d일, 오류 %d일, IMAX 회차 %d개, 신규 %d개, "
-            "좌석변경 %d개, 장애인석만 남아 제외 %d개, A열만 남아 제외 %d개, "
+            "좌석변경 %d개, A열만 남아 제외 %d개, "
             "0석 제외 %d개, 예매 마감 제외 %d개, 좌석판별 대기 %d개, "
             "미판별 7석 이상 알림 %d개, "
-            "HTTP 429 %d개, 일정 생략 %d일, 좌석상세 생략 %d개",
-            len(payloads),
+            "HTTP 429 %d개, 일정 생략 %d일, 좌석상세 생략 %d개, "
+            "보류 재조회 생략 %d개",
+            tally.successful_dates,
             len(errors),
-            len(sessions),
-            len(new_sessions),
-            seat_changes,
-            suppressed_accessible_only,
-            suppressed_row_a_only,
-            suppressed_sold_out,
-            len(closed_sessions),
-            len(deferred_seat_detail_keys),
-            unclassified_fallback_alerts,
-            rate_limited_requests,
-            schedule_skipped_dates,
-            seat_detail_skipped,
+            tally.matching_sessions,
+            tally.new_sessions,
+            tally.seat_changes,
+            tally.suppressed_row_a_only,
+            tally.suppressed_sold_out,
+            tally.suppressed_closed,
+            len(tally.deferred_keys),
+            tally.unclassified_fallback_alerts,
+            tally.rate_limited_requests,
+            tally.schedule_skipped_dates,
+            tally.seat_detail_skipped,
+            tally.deferred_rechecks_skipped,
         )
         return CycleResult(
-            successful_dates=len(payloads),
+            successful_dates=tally.successful_dates,
             failed_dates=len(errors),
-            matching_sessions=len(sessions),
-            new_sessions=len(new_sessions),
-            seat_changes=seat_changes,
-            suppressed_accessible_only=suppressed_accessible_only,
-            suppressed_row_a_only=suppressed_row_a_only,
-            suppressed_sold_out=suppressed_sold_out,
-            deferred_seat_details=len(deferred_seat_detail_keys),
-            unclassified_fallback_alerts=unclassified_fallback_alerts,
-            seat_detail_errors=len(seat_detail_errors),
-            rate_limited_requests=rate_limited_requests,
-            schedule_skipped_dates=schedule_skipped_dates,
-            seat_detail_skipped=seat_detail_skipped,
+            matching_sessions=tally.matching_sessions,
+            new_sessions=tally.new_sessions,
+            seat_changes=tally.seat_changes,
+            suppressed_row_a_only=tally.suppressed_row_a_only,
+            suppressed_sold_out=tally.suppressed_sold_out,
+            deferred_seat_details=len(tally.deferred_keys),
+            unclassified_fallback_alerts=tally.unclassified_fallback_alerts,
+            seat_detail_errors=tally.seat_detail_errors,
+            rate_limited_requests=tally.rate_limited_requests,
+            schedule_skipped_dates=tally.schedule_skipped_dates,
+            seat_detail_skipped=tally.seat_detail_skipped,
             requested_dates=len(dates),
             full_scan=plan.full_scan,
-            suppressed_closed=len(closed_sessions),
+            suppressed_closed=tally.suppressed_closed,
+            deferred_rechecks_skipped=tally.deferred_rechecks_skipped,
         )
 
 
