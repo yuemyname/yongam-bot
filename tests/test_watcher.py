@@ -4,6 +4,7 @@ import http.client
 import json
 import logging
 import os
+import re
 from pathlib import Path
 import tempfile
 import threading
@@ -18,10 +19,14 @@ from watcher import (
     ALERT_MODE_SEATS_ONLY,
     ALERT_OPEN,
     ALERT_SEATS,
+    ALERT_SEATS_SWEET,
     ALERT_SEATS_UNCLASSIFIED,
     ALERT_SYSTEM,
     SCAN_MODE_CURSOR,
     SCAN_MODE_FULL,
+    MIN_SEATS_DEFAULT,
+    SEAT_SELECTION_ALL,
+    SEAT_SELECTION_SWEET,
     STATE_VERSION,
     BookingSession,
     CgvClient,
@@ -33,6 +38,9 @@ from watcher import (
     TelegramError,
     TimezoneFormatter,
     Watcher,
+    _available_seat_line,
+    _available_seat_count,
+    _sweet_seat_snapshot,
     booking_url_for_session,
     _seat_snapshot_changed,
     extract_seat_snapshot,
@@ -201,6 +209,7 @@ class SeatSnapshotTests(unittest.TestCase):
                             {
                                 "seatLocNo": "1",
                                 "seatRowNm": "B",
+                                "seatNo": "12",
                                 "seatStusCd": "00",
                                 "seatSaleYn": "Y",
                                 "seatSalfrmCd": "01",
@@ -208,6 +217,7 @@ class SeatSnapshotTests(unittest.TestCase):
                             {
                                 "seatLocNo": "2",
                                 "seatRowNm": "A",
+                                "seatNo": "1",
                                 "seatStusCd": "00",
                                 "seatSaleYn": "Y",
                                 "seatSalfrmCd": "04",
@@ -215,6 +225,7 @@ class SeatSnapshotTests(unittest.TestCase):
                             {
                                 "seatLocNo": "3",
                                 "seatRowNm": "C",
+                                "seatNo": "14",
                                 "seatStusCd": "02",
                                 "seatSaleYn": "Y",
                                 "seatSalfrmCd": "01",
@@ -228,6 +239,7 @@ class SeatSnapshotTests(unittest.TestCase):
         self.assertEqual(snapshot.usable, 1)
         self.assertEqual(snapshot.mapped_total, 2)
         self.assertEqual(snapshot.available_rows, ("A", "B"))
+        self.assertEqual(snapshot.available_seats, (("B", "12"),))
         self.assertFalse(snapshot.row_a_only)
 
     def test_row_a_only_ignores_sale_form_code(self):
@@ -289,6 +301,7 @@ class SeatSnapshotTests(unittest.TestCase):
                     {
                         "seatLocNo": "A1",
                         "seatRowNm": "A",
+                        "seatNo": "1",
                         "seatStusCd": "00",
                         "seatSaleYn": "Y",
                         "seatSalfrmCd": "01",
@@ -296,6 +309,7 @@ class SeatSnapshotTests(unittest.TestCase):
                     {
                         "seatLocNo": "W1",
                         "seatRowNm": "B",
+                        "seatNo": "7",
                         "seatStusCd": "00",
                         "seatSaleYn": "Y",
                         "seatSalfrmCd": "04",
@@ -308,8 +322,112 @@ class SeatSnapshotTests(unittest.TestCase):
 
         self.assertEqual(snapshot.usable, 1)
         self.assertEqual(snapshot.available_rows, ("A", "B"))
+        self.assertEqual(snapshot.available_seats, (("B", "7"),))
         self.assertFalse(snapshot.row_a_only)
         self.assertFalse(snapshot.should_suppress)
+
+    def test_formats_rows_and_compacts_consecutive_seat_numbers(self):
+        snapshot = SeatSnapshot(
+            total=7,
+            usable=6,
+            mapped_total=7,
+            available_rows=("A", "B", "C"),
+            available_seats=(
+                ("B", "1"),
+                ("B", "2"),
+                ("B", "3"),
+                ("B", "5"),
+                ("C", "10"),
+                ("C", "11"),
+            ),
+        )
+
+        self.assertEqual(
+            _available_seat_line(snapshot),
+            "A열 제외 잔여 좌석: B1~3, 5 / C10~11",
+        )
+
+    def test_keeps_row_information_when_seat_number_is_missing(self):
+        payload = {
+            "data": {
+                "seats": [
+                    {
+                        "seatLocNo": "internal-1",
+                        "seatRowNm": "B",
+                        "seatStusCd": "00",
+                        "seatSaleYn": "Y",
+                    }
+                ]
+            }
+        }
+
+        snapshot = extract_seat_snapshot(payload, scheduled_remaining=1)
+
+        self.assertTrue(snapshot.seat_map_complete)
+        self.assertIsNone(snapshot.available_seats)
+        self.assertEqual(
+            _available_seat_line(snapshot),
+            "A열 제외 잔여 좌석: B열 (좌석 번호 미확인)",
+        )
+
+    def test_summarizes_rows_when_seat_location_line_is_too_long(self):
+        snapshot = SeatSnapshot(
+            total=6,
+            usable=6,
+            mapped_total=6,
+            available_rows=("B", "C"),
+            available_seats=(
+                ("B", "1"),
+                ("B", "3"),
+                ("B", "5"),
+                ("C", "2"),
+                ("C", "4"),
+                ("C", "6"),
+            ),
+        )
+
+        self.assertEqual(
+            _available_seat_line(snapshot, max_chars=20),
+            "A열 제외 잔여 좌석: B열 3석 / C열 3석 (좌석 번호가 많아 행별 수량으로 요약)",
+        )
+
+    def test_sweet_preset_combines_all_three_recommended_areas(self):
+        locations = (
+            ("F", "15"),
+            ("F", "16"),
+            ("G", "29"),
+            ("G", "30"),
+            ("H", "13"),
+            ("I", "32"),
+            ("J", "11"),
+            ("K", "34"),
+            ("L", "34"),
+            ("L", "35"),
+            ("M", "20"),
+        )
+        snapshot = SeatSnapshot(
+            total=len(locations),
+            usable=len(locations),
+            mapped_total=len(locations),
+            available_rows=tuple(sorted({row for row, _number in locations})),
+            available_seats=locations,
+        )
+
+        sweet = _sweet_seat_snapshot(snapshot)
+
+        self.assertIsNotNone(sweet)
+        self.assertEqual(
+            sweet.available_seats,
+            (
+                ("F", "16"),
+                ("G", "29"),
+                ("H", "13"),
+                ("I", "32"),
+                ("J", "11"),
+                ("K", "34"),
+                ("L", "34"),
+            ),
+        )
 
 
 class StateStoreTests(unittest.TestCase):
@@ -358,6 +476,7 @@ class StateStoreTests(unittest.TestCase):
                     usable=3,
                     mapped_total=5,
                     available_rows=("A", "B"),
+                    available_seats=(("B", "10"), ("B", "11"), ("B", "12")),
                 ),
             )
             store.save()
@@ -369,10 +488,18 @@ class StateStoreTests(unittest.TestCase):
             self.assertEqual(
                 reloaded.seat_snapshot("session").available_rows, ("A", "B")
             )
+            self.assertEqual(
+                reloaded.seat_snapshot("session").available_seats,
+                (("B", "10"), ("B", "11"), ("B", "12")),
+            )
             record = json.loads(state_path.read_text(encoding="utf-8"))["seat_counts"][
                 "session"
             ]
             self.assertEqual(record["usable"], 3)
+            self.assertEqual(
+                record["available_seats"],
+                [["B", "10"], ["B", "11"], ["B", "12"]],
+            )
             self.assertNotIn("general", record)
             self.assertNotIn("accessible", record)
 
@@ -408,13 +535,21 @@ class StateStoreTests(unittest.TestCase):
 
     def test_change_detection_compares_non_a_usable_count(self):
         previous = SeatSnapshot(
-            total=5, usable=2, mapped_total=5, available_rows=("A", "B")
+            total=5,
+            usable=2,
+            mapped_total=5,
+            available_rows=("A", "B"),
+            available_seats=(("B", "1"), ("B", "2")),
         )
         same = dataclasses.replace(previous)
         changed = dataclasses.replace(previous, usable=3)
+        moved = dataclasses.replace(
+            previous, available_seats=(("B", "1"), ("B", "3"))
+        )
 
         self.assertFalse(_seat_snapshot_changed(previous, same))
         self.assertTrue(_seat_snapshot_changed(previous, changed))
+        self.assertTrue(_seat_snapshot_changed(previous, moved))
 
 class StatePruningTests(unittest.TestCase):
     @staticmethod
@@ -502,45 +637,12 @@ class AlertModeStateTests(unittest.TestCase):
             self.assertEqual(store.subscriber_ids_for(ALERT_SEATS), ("1", "3"))
             self.assertEqual(store.subscriber_ids_for(ALERT_SYSTEM), ("1", "2", "3"))
 
-    def test_unclassified_seat_alerts_skip_verified_only_subscribers(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            store = StateStore(Path(temporary) / "notified.json")
-            for chat_id in ("1", "2", "3"):
-                store.add_subscriber(chat_id)
-            store.set_alert_mode("3", ALERT_MODE_OPEN_ONLY)
-            self.assertTrue(store.set_verified_seats_only("2", True))
-
-            # Classified seat alerts still reach both seat subscribers.
-            self.assertEqual(store.subscriber_ids_for(ALERT_SEATS), ("1", "2"))
-            # Unclassified ones skip the subscriber who asked for verified only.
-            self.assertEqual(
-                store.subscriber_ids_for(ALERT_SEATS_UNCLASSIFIED), ("1",)
-            )
-            # The open-only subscriber is never in either seat audience.
-            self.assertNotIn("3", store.subscriber_ids_for(ALERT_SEATS))
-
-    def test_verified_seats_preference_defaults_off_and_persists(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            path = Path(temporary) / "notified.json"
-            store = StateStore(path)
-            store.add_subscriber("111")
-
-            self.assertFalse(store.verified_seats_only("111"))
-            self.assertTrue(store.set_verified_seats_only("111", True))
-            self.assertFalse(store.set_verified_seats_only("111", True))
-            store.save()
-
-            reloaded = StateStore(path)
-            reloaded.load()
-            self.assertTrue(reloaded.verified_seats_only("111"))
-            self.assertTrue(reloaded.set_verified_seats_only("111", False))
-
     def test_subscriber_stored_before_the_feature_accepts_unclassified(self):
         with tempfile.TemporaryDirectory() as temporary:
             store = StateStore(Path(temporary) / "notified.json")
             store.data["subscribers"]["999"] = {"subscribed_at": "2026-01-01T00:00:00"}
 
-            self.assertFalse(store.verified_seats_only("999"))
+            self.assertEqual(store.seat_selection("999"), SEAT_SELECTION_ALL)
             self.assertIn("999", store.subscriber_ids_for(ALERT_SEATS_UNCLASSIFIED))
 
     def test_rejects_an_unknown_mode(self):
@@ -549,6 +651,35 @@ class AlertModeStateTests(unittest.TestCase):
             store.add_subscriber("1")
             with self.assertRaises(ValueError):
                 store.set_alert_mode("1", "nope")
+
+    def test_seat_selection_defaults_to_all_and_routes_sweet_separately(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            path = Path(temporary) / "notified.json"
+            store = StateStore(path)
+            store.add_subscriber("all")
+            store.add_subscriber("sweet")
+
+            self.assertEqual(store.seat_selection("all"), SEAT_SELECTION_ALL)
+            self.assertTrue(
+                store.set_seat_selection("sweet", SEAT_SELECTION_SWEET)
+            )
+            self.assertEqual(store.subscriber_ids_for(ALERT_SEATS), ("all",))
+            self.assertEqual(
+                store.subscriber_ids_for(ALERT_SEATS_SWEET), ("sweet",)
+            )
+            self.assertEqual(
+                store.subscriber_ids_for(ALERT_SEATS_UNCLASSIFIED), ("all",)
+            )
+            self.assertEqual(
+                store.subscriber_ids_for(ALERT_OPEN), ("all", "sweet")
+            )
+            store.save()
+
+            reloaded = StateStore(path)
+            reloaded.load()
+            self.assertEqual(
+                reloaded.seat_selection("sweet"), SEAT_SELECTION_SWEET
+            )
 
 
 class ScanPlanTests(unittest.TestCase):
@@ -674,6 +805,749 @@ class ScanPlanTests(unittest.TestCase):
             self.assertFalse(watcher.state.advance_frontier(dt.date(2026, 8, 20)))
             self.assertTrue(watcher.state.advance_frontier(dt.date(2026, 8, 21)))
             self.assertEqual(watcher.state.frontier_date, dt.date(2026, 8, 21))
+
+
+class MinimumSeatsTests(unittest.TestCase):
+    """The /count setting: how many seats must be on sale."""
+
+    TODAY = dt.date(2026, 8, 26)
+
+    @staticmethod
+    def _snapshot(usable, *, rows=("A", "H"), seats=None):
+        available = (
+            seats
+            if seats is not None
+            else tuple(("H", str(i)) for i in range(1, usable + 1))
+        )
+        return SeatSnapshot(
+            total=usable + 1,  # one A-row seat always sits unsold
+            usable=usable,
+            mapped_total=usable + 1,
+            available_rows=rows,
+            available_seats=available,
+        )
+
+    def test_available_count_ignores_row_a(self):
+        # Four seats on sale, one of them in row A.
+        self.assertEqual(_available_seat_count(self._snapshot(3)), 3)
+
+    def test_available_count_is_zero_when_rows_cannot_be_read(self):
+        # The schedule total counts row A, which is exactly what this
+        # audience excluded, so an unreadable map confirms nothing.
+        self.assertEqual(_available_seat_count(SeatSnapshot(total=11)), 0)
+
+    def test_a_partly_read_map_counts_only_its_confirmed_non_a_seats(self):
+        """Eight seats left, one confirmed outside row A.
+
+        The other seven were not classified, so a two-seat subscriber must
+        not be told this showing has a pair.
+        """
+
+        current = SeatSnapshot(
+            total=8, usable=1, mapped_total=2, available_rows=("A", "H")
+        )
+
+        self.assertTrue(current.uses_unclassified_fallback)
+        self.assertEqual(_available_seat_count(current), 1)
+
+    def _watcher(self, temporary, **overrides):
+        config = dataclasses.replace(
+            make_config(Path(temporary)),
+            target_start=self.TODAY,
+            target_end=self.TODAY,
+            **overrides,
+        )
+        logger = logging.getLogger(f"min-seats-{id(self)}")
+        logger.handlers = [logging.NullHandler()]
+        watcher = Watcher(config, logger=logger)
+        watcher.state.remove_subscriber(config.telegram_chat_id)
+        return watcher
+
+    def test_default_is_no_threshold_at_all(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary)
+            watcher.state.add_subscriber("any")
+
+            self.assertEqual(watcher.state.min_seats("any"), MIN_SEATS_DEFAULT)
+            # Even a seat count the bot could not read still reaches the
+            # default audience; the setting must not silently narrow them.
+            self.assertEqual(
+                watcher.state.subscriber_ids_for(ALERT_SEATS, seats_available=0),
+                ("any",),
+            )
+
+    def test_a_setting_saved_under_the_old_name_is_kept(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary)
+            watcher.state.add_subscriber("pair")
+            # What a subscriber's record looks like from before the field was
+            # renamed. Losing it would silently widen their alerts.
+            record = dict(watcher.state.data["subscribers"]["pair"])
+            record.pop("min_seats", None)
+            record["min_cancel"] = 2
+            watcher.state.data["subscribers"]["pair"] = record
+
+            self.assertEqual(watcher.state.min_seats("pair"), 2)
+            self.assertFalse(watcher.state.set_min_seats("pair", 2))
+
+            self.assertTrue(watcher.state.set_min_seats("pair", 1))
+            self.assertNotIn(
+                "min_cancel", watcher.state.data["subscribers"]["pair"]
+            )
+            self.assertEqual(watcher.state.min_seats("pair"), 1)
+
+    def test_two_seat_minimum_filters_by_how_many_are_on_sale(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary)
+            watcher.state.add_subscriber("any")
+            watcher.state.add_subscriber("pair")
+            self.assertTrue(watcher.state.set_min_seats("pair", 2))
+
+            for available, expected in ((0, ("any",)), (1, ("any",)),
+                                        (2, ("any", "pair")),
+                                        (5, ("any", "pair"))):
+                self.assertEqual(
+                    watcher.state.subscriber_ids_for(
+                        ALERT_SEATS, seats_available=available
+                    ),
+                    expected,
+                    f"{available}석 남음",
+                )
+
+    def test_booking_open_alerts_ignore_the_minimum(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary)
+            watcher.state.add_subscriber("pair")
+            watcher.state.set_min_seats("pair", 2)
+
+            # Detecting a newly opened showing is the bot's whole point, so no
+            # seat-count setting may withhold it.
+            self.assertEqual(
+                watcher.state.subscriber_ids_for(ALERT_OPEN), ("pair",)
+            )
+            self.assertEqual(
+                watcher.state.subscriber_ids_for(ALERT_SYSTEM), ("pair",)
+            )
+
+    def _run_seat_levels(self, watcher, levels):
+        usable = {"n": levels[0]}
+        watcher.cgv.fetch_date = lambda _date: {
+            "data": [
+                {
+                    "scnsNm": "IMAX관",
+                    "scnYmd": self.TODAY.strftime("%Y%m%d"),
+                    "scnsrtTm": "2330",
+                    "scnsNo": "13",
+                    "scnSseq": "4",
+                    "frSeatCnt": usable["n"] + 1,
+                    "stcnt": 200,
+                }
+            ]
+        }
+        watcher.cgv.fetch_seat_snapshot = lambda _session: self._snapshot(
+            usable["n"]
+        )
+        sent = []
+        watcher.telegram.send_message = lambda text, **kwargs: sent.append(
+            (kwargs.get("chat_id"), text)
+        )
+
+        watcher.run_cycle()  # first sighting: booking-open alert
+        watcher.run_cycle()  # baseline seat map
+        received = []
+        for count in levels[1:]:
+            usable["n"] = count
+            before = len(sent)
+            watcher.run_cycle()
+            received.append(sorted(chat for chat, _text in sent[before:]))
+        return received
+
+    def test_one_seat_left_skips_the_pair_subscriber(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(
+                Config, "local_now", return_value=_kst(self.TODAY)
+            ):
+                watcher = self._watcher(temporary)
+                watcher.state.add_subscriber("any")
+                watcher.state.add_subscriber("pair")
+                watcher.state.set_min_seats("pair", 2)
+
+                # 5석 -> 1석 -> 3석 -> 3석(변화 없음)
+                received = self._run_seat_levels(watcher, [5, 1, 3, 3])
+
+            self.assertEqual(
+                received, [["any"], ["any", "pair"], ["any", "pair"]]
+            )
+
+    def test_a_sold_out_showing_reaches_nobody(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(
+                Config, "local_now", return_value=_kst(self.TODAY)
+            ):
+                watcher = self._watcher(temporary)
+                watcher.state.add_subscriber("any")
+                received = self._run_seat_levels(watcher, [5, 0, 0])
+
+            self.assertEqual(received, [[], []])
+
+    def test_sweet_subscribers_are_measured_inside_the_sweet_area(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary)
+            watcher.state.add_subscriber("pair-sweet")
+            watcher.state.set_seat_selection("pair-sweet", SEAT_SELECTION_SWEET)
+            watcher.state.set_min_seats("pair-sweet", 2)
+
+            # Three seats on sale, only one of them inside the sweet ranges.
+            current = self._snapshot(
+                3, seats=(("H", "20"), ("H", "1"), ("H", "2"))
+            )
+            sweet = _sweet_seat_snapshot(current)
+
+            self.assertEqual(_available_seat_count(current), 3)
+            self.assertEqual(_available_seat_count(sweet), 1)
+            self.assertEqual(
+                watcher.state.subscriber_ids_for(
+                    ALERT_SEATS_SWEET,
+                    seats_available=_available_seat_count(sweet),
+                ),
+                (),
+            )
+
+    def test_count_commands_change_report_and_persist_the_minimum(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = dataclasses.replace(
+                make_config(Path(temporary)), subscriptions_enabled=True
+            )
+            logger = logging.getLogger(f"count-cmd-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger)
+            replies = []
+
+            def batch(update_id, text, chat_id=111222):
+                return [
+                    {
+                        "update_id": update_id,
+                        "message": {
+                            "text": text,
+                            "chat": {"id": chat_id, "type": "private"},
+                        },
+                    }
+                ]
+
+            batches = [
+                batch(1, "/count_2", chat_id=555),
+                batch(2, "/start"),
+                batch(3, "/count_2@YongsanBot"),
+                batch(4, "/status"),
+                batch(5, "/count_2"),
+                batch(6, "/count"),
+                batch(7, "/count 9"),
+                batch(8, "/count_1"),
+            ]
+            watcher.telegram.get_updates = lambda **_kwargs: batches.pop(0)
+            watcher.telegram.send_message = lambda text, **kwargs: replies.append(
+                (kwargs.get("chat_id"), text)
+            )
+
+            watcher.sync_subscribers()
+            self.assertIn("구독 중이 아닙니다", replies[-1][1])
+
+            watcher.sync_subscribers()
+            self.assertEqual(watcher.state.min_seats("111222"), MIN_SEATS_DEFAULT)
+
+            watcher.sync_subscribers()
+            self.assertEqual(watcher.state.min_seats("111222"), 2)
+            self.assertIn("2석 이상 남았을 때만", replies[-1][1])
+
+            watcher.sync_subscribers()
+            self.assertIn("예매 가능 최소 좌석: 2석 이상 남았을 때만", replies[-1][1])
+
+            watcher.sync_subscribers()
+            self.assertIn("이미 이렇게 설정", replies[-1][1])
+
+            watcher.sync_subscribers()
+            self.assertIn("현재 예매 가능 최소 좌석", replies[-1][1])
+
+            watcher.sync_subscribers()
+            self.assertIn("알 수 없는 좌석 수", replies[-1][1])
+            self.assertEqual(watcher.state.min_seats("111222"), 2)
+
+            watcher.sync_subscribers()
+            self.assertEqual(watcher.state.min_seats("111222"), MIN_SEATS_DEFAULT)
+
+            reloaded = StateStore(config.state_file)
+            reloaded.load()
+            self.assertEqual(
+                reloaded.min_seats("111222"), MIN_SEATS_DEFAULT
+            )
+
+
+class SeatsOnSaleAlertTests(unittest.TestCase):
+    """The alert reports what is bookable now, not what changed."""
+
+    TODAY = dt.date(2026, 8, 26)
+    KEY = "0013:30001323:2026-08-26:23:30"
+
+    def _watcher(self, temporary, **overrides):
+        config = dataclasses.replace(
+            make_config(Path(temporary)),
+            target_start=self.TODAY,
+            target_end=self.TODAY,
+            **overrides,
+        )
+        logger = logging.getLogger(f"on-sale-{id(self)}")
+        logger.handlers = [logging.NullHandler()]
+        watcher = Watcher(config, logger=logger)
+        watcher.state.remove_subscriber(config.telegram_chat_id)
+        watcher.state.add_subscriber("구독자")
+        return watcher
+
+    def _run(self, watcher, levels):
+        """Walk a showing through seat counts; return alerts per cycle."""
+
+        free = {"n": levels[0]}
+        watcher.cgv.fetch_date = lambda _date: {
+            "data": [
+                {
+                    "scnsNm": "IMAX관",
+                    "scnYmd": self.TODAY.strftime("%Y%m%d"),
+                    "scnsrtTm": "2330",
+                    "scnsNo": "13",
+                    "scnSseq": "4",
+                    "frSeatCnt": free["n"],
+                    "stcnt": 624,
+                }
+            ]
+        }
+
+        def seat(_session):
+            seats = tuple(("B", str(i)) for i in range(1, free["n"] + 1))
+            return SeatSnapshot(
+                total=len(seats),
+                usable=len(seats),
+                mapped_total=len(seats),
+                available_rows=("B",) if seats else (),
+                available_seats=seats,
+            )
+
+        watcher.cgv.fetch_seat_snapshot = seat
+        sent = []
+        watcher.telegram.send_message = lambda text, **_kwargs: sent.append(text)
+
+        per_cycle = []
+        for count in levels:
+            free["n"] = count
+            before = len(sent)
+            watcher.run_cycle()
+            per_cycle.append(sent[before:])
+        return per_cycle
+
+    def test_an_unchanged_showing_is_announced_again_every_cycle(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(
+                Config, "local_now", return_value=_kst(self.TODAY)
+            ):
+                watcher = self._watcher(temporary)
+                cycles = self._run(watcher, [3, 3, 3, 3])
+
+            headers = [
+                [text.splitlines()[0] for text in cycle] for cycle in cycles
+            ]
+            self.assertEqual(
+                headers,
+                [
+                    ["🎟️ CGV 예매 오픈 감지"],
+                    ["💺 CGV 예매 가능 좌석"],
+                    ["💺 CGV 예매 가능 좌석"],
+                    ["💺 CGV 예매 가능 좌석"],
+                ],
+            )
+
+    def test_a_sold_out_showing_goes_quiet_and_speaks_up_again(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(
+                Config, "local_now", return_value=_kst(self.TODAY)
+            ):
+                watcher = self._watcher(temporary)
+                # opened -> on sale -> sold out -> still sold out -> a
+                # cancellation ticket appears
+                cycles = self._run(watcher, [3, 3, 0, 0, 2])
+
+            self.assertEqual([len(cycle) for cycle in cycles], [1, 1, 0, 0, 1])
+            self.assertIn("잔여좌석/총좌석: 2/624석", cycles[4][0])
+
+    def test_a_repeat_carries_no_previous_count(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(
+                Config, "local_now", return_value=_kst(self.TODAY)
+            ):
+                watcher = self._watcher(temporary)
+                cycles = self._run(watcher, [5, 5, 4, 4])
+
+            # The cycle the count moved contrasts with the old value; the
+            # cycle after it has nothing to contrast with, so it says only
+            # what is on sale.
+            self.assertIn("잔여좌석/총좌석: 4/624석 (이전 5/624석)", cycles[2][0])
+            self.assertIn("잔여좌석/총좌석: 4/624석\n", cycles[3][0])
+            self.assertNotIn("이전", cycles[3][0])
+
+    def test_the_repeat_interval_throttles_only_unchanged_showings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(
+                Config, "local_now", return_value=_kst(self.TODAY)
+            ):
+                # The clock is pinned, so nothing is ever due again: every
+                # repeat is throttled and only real movement gets through.
+                watcher = self._watcher(temporary, seat_alert_repeat_minutes=30)
+                cycles = self._run(watcher, [5, 5, 5, 4, 4])
+
+            self.assertEqual([len(cycle) for cycle in cycles], [1, 1, 0, 1, 0])
+            self.assertIn("예매 오픈 감지", cycles[0][0])
+            self.assertIn("4/624석 (이전 5/624석)", cycles[3][0])
+
+
+class BookingOpenWithoutSeatDetailTests(unittest.TestCase):
+    """Booking-open alerts ship on the schedule response alone."""
+
+    TODAY = dt.date(2026, 8, 26)
+    KEY = "0013:30001323:2026-08-26:14:30"
+    # Two sweet seats (J11~34), two ordinary ones, one in row A.
+    SEATS = [("A", "5"), ("B", "10"), ("C", "11"), ("J", "20"), ("J", "21")]
+
+    def _watcher(self, temporary):
+        config = dataclasses.replace(
+            make_config(Path(temporary)),
+            target_start=self.TODAY,
+            target_end=self.TODAY,
+        )
+        logger = logging.getLogger(f"open-fast-{id(self)}")
+        logger.handlers = [logging.NullHandler()]
+        watcher = Watcher(config, logger=logger)
+        watcher.state.remove_subscriber(config.telegram_chat_id)
+        for who in ("기본", "명당", "2매이상"):
+            watcher.state.add_subscriber(who)
+        watcher.state.set_seat_selection("명당", SEAT_SELECTION_SWEET)
+        watcher.state.set_min_seats("2매이상", 2)
+        return watcher
+
+    def _wire(self, watcher, sold):
+        """Sell seats off the front of SEATS; return the request/alert logs."""
+
+        def free_seats():
+            return tuple(self.SEATS[sold["n"]:])
+
+        watcher.cgv.fetch_date = lambda _date: {
+            "data": [
+                {
+                    "scnsNm": "IMAX관",
+                    "scnYmd": self.TODAY.strftime("%Y%m%d"),
+                    "scnsrtTm": "1430",
+                    "scnsNo": "13",
+                    "scnSseq": "4",
+                    "frSeatCnt": len(free_seats()),
+                    "stcnt": 624,
+                }
+            ]
+        }
+        seat_requests = []
+
+        def fetch_seat(session):
+            seat_requests.append(session.start_time)
+            seats = free_seats()
+            non_a = tuple(seat for seat in seats if seat[0] != "A")
+            return SeatSnapshot(
+                total=len(seats),
+                usable=len(non_a),
+                mapped_total=len(seats),
+                available_rows=tuple(sorted({row for row, _ in seats})),
+                available_seats=non_a,
+            )
+
+        watcher.cgv.fetch_seat_snapshot = fetch_seat
+        sent = []
+        watcher.telegram.send_message = lambda text, **kwargs: sent.append(
+            (kwargs.get("chat_id"), text)
+        )
+        return seat_requests, sent
+
+    def test_the_opening_cycle_makes_no_seat_request(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(
+                Config, "local_now", return_value=_kst(self.TODAY)
+            ):
+                watcher = self._watcher(temporary)
+                seat_requests, sent = self._wire(watcher, {"n": 0})
+                result = watcher.run_cycle()
+
+            self.assertEqual(seat_requests, [])
+            self.assertEqual(result.new_sessions, 1)
+            self.assertEqual(
+                sorted(chat for chat, _text in sent),
+                ["2매이상", "기본", "명당"],
+            )
+            # /seat_sweet and /count_2 never withhold a booking-open alert.
+            self.assertTrue(
+                all("예매 오픈 감지" in text for _chat, text in sent)
+            )
+
+    def test_the_next_cycle_records_the_baseline_and_announces_the_seats(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(
+                Config, "local_now", return_value=_kst(self.TODAY)
+            ):
+                watcher = self._watcher(temporary)
+                seat_requests, sent = self._wire(watcher, {"n": 0})
+                watcher.run_cycle()
+                sent.clear()
+                watcher.run_cycle()
+
+                self.assertEqual(seat_requests, ["14:30"])
+                stored = watcher.state.seat_snapshot(self.KEY)
+
+            self.assertTrue(stored.seat_map_complete)
+            self.assertEqual(stored.usable, 4)
+            # The map it just read says seats are on sale, so every audience
+            # hears about them.
+            self.assertEqual(
+                sorted(chat for chat, _text in sent),
+                ["2매이상", "기본", "명당"],
+            )
+
+    def test_seat_alerts_are_normal_from_the_baseline_onward(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            sold = {"n": 0}
+            with patch.object(
+                Config, "local_now", return_value=_kst(self.TODAY)
+            ):
+                watcher = self._watcher(temporary)
+                seat_requests, sent = self._wire(watcher, sold)
+                watcher.run_cycle()  # 예매 오픈
+                watcher.run_cycle()  # 좌석표 기준선
+
+                def cycle(sold_count):
+                    sold["n"] = sold_count
+                    sent.clear()
+                    watcher.run_cycle()
+                    return sorted(chat for chat, _text in sent)
+
+                # A5, B10, C11 sell: five seats down to two.
+                sale = cycle(3)
+                # B10 and C11 come back: two ordinary seats freed at once.
+                pair = cycle(1)
+                pair_message = next(text for _chat, text in sent)
+                # A5 comes back: the non-A count does not move.
+                row_a = cycle(0)
+
+            # Two seats left and both are sweet ones, so every audience
+            # qualifies: the alert reports what is on sale, not what moved.
+            self.assertEqual(sale, ["2매이상", "기본", "명당"])
+            self.assertEqual(pair, ["2매이상", "기본", "명당"])
+            self.assertEqual(row_a, ["2매이상", "기본", "명당"])
+            self.assertIn("잔여좌석/총좌석: 4/624석 (이전 2/624석)", pair_message)
+            self.assertIn("A열 제외 예매 가능: 2석 → 4석", pair_message)
+            self.assertIn("A열 제외 잔여 좌석: B10 / C11 / J20~21", pair_message)
+
+    def test_a_sold_out_new_showing_is_announced_anyway(self):
+        """A date and time never seen before is news even at zero seats.
+
+        Withholding it would keep the showing off the announced list, and
+        the cancellation alerts that follow only fire for showings on it.
+        """
+
+        with tempfile.TemporaryDirectory() as temporary:
+            sold = {"n": len(self.SEATS)}
+            with patch.object(
+                Config, "local_now", return_value=_kst(self.TODAY)
+            ):
+                watcher = self._watcher(temporary)
+                seat_requests, sent = self._wire(watcher, sold)
+                result = watcher.run_cycle()
+                announced = list(sent)
+                requests_while_sold_out = list(seat_requests)
+
+                # It is on the list now, so a returned ticket reaches everyone.
+                sent.clear()
+                sold["n"] = len(self.SEATS) - 2
+                watcher.run_cycle()
+
+            self.assertEqual(requests_while_sold_out, [])
+            self.assertEqual(result.new_sessions, 1)
+            self.assertEqual(len(announced), 3)
+            self.assertIn("0/624석 (매진 · 취소표 나오면 알림)", announced[0][1])
+            self.assertEqual(
+                sorted(chat for chat, _text in sent),
+                ["2매이상", "기본", "명당"],
+            )
+
+
+class ForcedSeatRecheckTests(unittest.TestCase):
+    """Seat maps re-read even when the schedule total did not move."""
+
+    TODAY = dt.date(2026, 8, 26)
+
+    def _watcher(self, temporary, **overrides):
+        config = dataclasses.replace(make_config(Path(temporary)), **overrides)
+        logger = logging.getLogger(f"forced-recheck-{id(self)}")
+        logger.handlers = [logging.NullHandler()]
+        return Watcher(config, logger=logger)
+
+    def _forced_offsets(self, watcher, cycle, window=14):
+        watcher._cycle_index = cycle
+        return [
+            offset
+            for offset in range(window)
+            if watcher._forces_seat_recheck(
+                self.TODAY + dt.timedelta(days=offset), self.TODAY
+            )
+        ]
+
+    def test_nearest_days_are_rechecked_every_cycle(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary)
+
+            for cycle in range(10):
+                self.assertEqual(
+                    self._forced_offsets(watcher, cycle)[:2], [0, 1]
+                )
+
+    def test_rotation_covers_every_date_once_per_full_pass(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary)
+            cycles = watcher.config.seat_recheck_rotate_cycles
+
+            rotated = [
+                offset
+                for cycle in range(cycles)
+                for offset in self._forced_offsets(watcher, cycle)
+                if offset >= watcher.config.seat_recheck_always_days
+            ]
+
+            # One slice per cycle, and the whole rotation window exactly once.
+            self.assertEqual(sorted(rotated), [2, 3, 4, 5, 6])
+
+    def test_dates_beyond_the_rotation_window_are_never_forced(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary)
+
+            forced = {
+                offset
+                for cycle in range(20)
+                for offset in self._forced_offsets(watcher, cycle)
+            }
+
+            self.assertEqual(max(forced), watcher.config.seat_recheck_rotate_days - 1)
+
+    def test_past_show_dates_are_never_forced(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(temporary)
+
+            for cycle in range(10):
+                watcher._cycle_index = cycle
+                self.assertFalse(
+                    watcher._forces_seat_recheck(
+                        self.TODAY - dt.timedelta(days=1), self.TODAY
+                    )
+                )
+
+    def test_zero_length_windows_disable_the_forced_recheck(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher(
+                temporary,
+                seat_recheck_always_days=0,
+                seat_recheck_rotate_days=0,
+            )
+
+            for cycle in range(10):
+                self.assertEqual(self._forced_offsets(watcher, cycle), [])
+
+    def _watcher_for_composition_change(self, temporary, **overrides):
+        config = dataclasses.replace(
+            make_config(Path(temporary)),
+            target_start=self.TODAY,
+            target_end=self.TODAY,
+            **overrides,
+        )
+        logger = logging.getLogger(f"forced-recheck-run-{id(self)}")
+        logger.handlers = [logging.NullHandler()]
+        return Watcher(config, logger=logger)
+
+    @staticmethod
+    def _snapshot(usable):
+        # Nine seats stay on sale; only the A-row share of them moves.
+        return SeatSnapshot(
+            total=9,
+            usable=usable,
+            mapped_total=9,
+            available_rows=("A", "H"),
+            available_seats=tuple(("H", str(i)) for i in range(1, usable + 1)),
+        )
+
+    def _run_composition_change(self, watcher):
+        """Announce a showing, then move seats between A and H rows."""
+
+        watcher.cgv.fetch_date = lambda _date: {
+            "data": [
+                {
+                    "scnsNm": "IMAX관",
+                    "scnYmd": self.TODAY.strftime("%Y%m%d"),
+                    "scnsrtTm": "2330",
+                    "scnsNo": "13",
+                    "scnSseq": "4",
+                    "frSeatCnt": 9,
+                    "stcnt": 200,
+                }
+            ]
+        }
+        usable = {"count": 7}
+        seat_requests = []
+
+        def fetch_seat(_session):
+            seat_requests.append(usable["count"])
+            return self._snapshot(usable["count"])
+
+        watcher.cgv.fetch_seat_snapshot = fetch_seat
+        alerts = []
+        watcher.telegram.send_message = lambda text, **_kwargs: alerts.append(text)
+
+        watcher.run_cycle()  # booking-open alert, no seat request
+        watcher.run_cycle()  # baseline seat map
+        alerts.clear()
+        seat_requests.clear()
+        # The total stays at 9: an A-row seat sells while an H-row seat frees.
+        usable["count"] = 8
+        watcher.run_cycle()
+        return seat_requests, alerts
+
+    def test_composition_change_under_an_unchanged_total_is_detected(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(
+                Config, "local_now", return_value=_kst(self.TODAY)
+            ):
+                watcher = self._watcher_for_composition_change(temporary)
+                seat_requests, alerts = self._run_composition_change(watcher)
+
+            self.assertEqual(seat_requests, [8])
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("A열 제외 예매 가능: 7석 → 8석", alerts[0])
+
+    def test_composition_change_is_missed_without_the_forced_recheck(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            with patch.object(
+                Config, "local_now", return_value=_kst(self.TODAY)
+            ):
+                watcher = self._watcher_for_composition_change(
+                    temporary,
+                    seat_recheck_always_days=0,
+                    seat_recheck_rotate_days=0,
+                )
+                seat_requests, alerts = self._run_composition_change(watcher)
+
+            # Documents why the forced re-check exists: the schedule total is
+            # identical, so nothing asks CGV for the seat map again and the
+            # alert that does go out still carries the stale seat list.
+            self.assertEqual(seat_requests, [])
+            self.assertEqual(len(alerts), 1)
+            self.assertIn("A열 제외 예매 가능: 7석", alerts[0])
 
 
 class ConfigTests(unittest.TestCase):
@@ -833,7 +1707,9 @@ class WatcherIntegrationTests(unittest.TestCase):
             config = make_config(Path(temporary))
             logger = logging.getLogger(f"watcher-seat-rate-limit-{id(self)}")
             logger.handlers = [logging.NullHandler()]
-            watcher = Watcher(config, logger=logger, dry_run=True)
+            watcher = Watcher(config, logger=logger)
+            watcher.telegram.send_message = lambda *_args, **_kwargs: None
+            remaining = {"count": 2}
             watcher.cgv.fetch_date = lambda _date: {
                 "data": [
                     {
@@ -842,7 +1718,7 @@ class WatcherIntegrationTests(unittest.TestCase):
                         "scnsrtTm": start_time,
                         "scnsNo": "13",
                         "scnSseq": sequence,
-                        "frSeatCnt": 2,
+                        "frSeatCnt": remaining["count"],
                         "stcnt": 200,
                     }
                     for start_time, sequence in (
@@ -858,6 +1734,18 @@ class WatcherIntegrationTests(unittest.TestCase):
                 attempted_sessions.append(session.start_time)
                 raise FetchError("CGV 응답 오류: HTTP 429")
 
+            # Booking-open alerts make no seat requests, so the announcement
+            # and the baseline read have to happen before the rate limit is
+            # what the cycle runs into.
+            watcher.cgv.fetch_seat_snapshot = lambda session: SeatSnapshot(
+                total=session.remaining_seats,
+                usable=session.remaining_seats,
+                mapped_total=session.remaining_seats,
+                available_rows=("B",),
+            )
+            watcher.run_cycle()
+            watcher.run_cycle()
+            remaining["count"] = 3
             watcher.cgv.fetch_seat_snapshot = fail_first_seat_request
             result = watcher.run_cycle()
 
@@ -978,11 +1866,75 @@ class WatcherIntegrationTests(unittest.TestCase):
             second = watcher.run_cycle()
             self.assertEqual(second.seat_changes, 1)
             self.assertEqual({chat_id for chat_id, _ in sent}, {"2", "3"})
-            self.assertIn("잔여 좌석 변경", sent[0][1])
+            self.assertIn("예매 가능 좌석", sent[0][1])
+
+    def test_sweet_selection_filters_changes_but_not_new_openings(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = make_config(Path(temporary))
+            logger = logging.getLogger(f"watcher-sweet-routing-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger)
+            watcher.state.remove_subscriber(config.telegram_chat_id)
+            watcher.state.add_subscriber("all")
+            watcher.state.add_subscriber("sweet")
+            watcher.state.set_seat_selection("sweet", SEAT_SELECTION_SWEET)
+            seats = {("B", "1"), ("B", "5")}
+
+            watcher.cgv.fetch_date = lambda _date: self._schedule_payload(len(seats))
+
+            def snapshot(_session):
+                locations = tuple(sorted(seats))
+                return SeatSnapshot(
+                    total=len(locations),
+                    usable=len(locations),
+                    mapped_total=len(locations),
+                    available_rows=tuple(
+                        sorted({row for row, _number in locations})
+                    ),
+                    available_seats=locations,
+                )
+
+            watcher.cgv.fetch_seat_snapshot = snapshot
+            sent = []
+            watcher.telegram.send_message = lambda text, **kwargs: sent.append(
+                (kwargs.get("chat_id"), text)
+            )
+
+            first = watcher.run_cycle()
+            self.assertEqual(first.new_sessions, 1)
+            self.assertEqual({chat_id for chat_id, _text in sent}, {"all", "sweet"})
+            self.assertTrue(all("예매 오픈 감지" in text for _chat_id, text in sent))
+
+            # The open alert went out without reading seats, so the next
+            # cycle is the first to know which seats these are. None of them
+            # is a sweet seat, so only the whole-auditorium subscriber hears.
+            sent.clear()
+            watcher.run_cycle()
+            self.assertEqual([chat_id for chat_id, _text in sent], ["all"])
+
+            sent.clear()
+            seats.add(("B", "2"))
+            second = watcher.run_cycle()
+            self.assertEqual(second.seat_changes, 1)
+            self.assertEqual([chat_id for chat_id, _text in sent], ["all"])
+
+            sent.clear()
+            seats.add(("K", "21"))
+            third = watcher.run_cycle()
+            self.assertEqual(third.seat_changes, 1)
+            self.assertEqual({chat_id for chat_id, _text in sent}, {"all", "sweet"})
+            sweet_text = next(text for chat_id, text in sent if chat_id == "sweet")
+            self.assertIn("명당 예매 가능: 0석 → 1석", sweet_text)
+            self.assertIn("명당 잔여 좌석: K21", sweet_text)
+            self.assertNotIn("B1", sweet_text)
 
     def test_partial_open_delivery_retries_only_the_failed_subscriber(self):
         with tempfile.TemporaryDirectory() as temporary:
-            config = make_config(Path(temporary))
+            # Throttle repeats so this exercises the retry queue rather than
+            # the every-cycle availability alert.
+            config = dataclasses.replace(
+                make_config(Path(temporary)), seat_alert_repeat_minutes=60
+            )
             logger = logging.getLogger(f"watcher-partial-send-{id(self)}")
             logger.handlers = [logging.NullHandler()]
             watcher = Watcher(config, logger=logger)
@@ -995,6 +1947,10 @@ class WatcherIntegrationTests(unittest.TestCase):
                 usable=session.remaining_seats,
                 mapped_total=session.remaining_seats,
                 available_rows=("B",),
+                available_seats=tuple(
+                    ("B", str(number))
+                    for number in range(1, session.remaining_seats + 1)
+                ),
             )
 
             attempts = []
@@ -1013,9 +1969,11 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertEqual(successful, ["ok"])
             self.assertEqual(len(watcher.state.pending_deliveries()), 1)
 
-            # The failed-recipient queue survives a Railway restart.
+            # The failed-recipient queue survives a Railway restart.  The
+            # showing sells out meanwhile, so nothing new competes with the
+            # retry for this cycle's sends.
             restarted = Watcher(config, logger=logger)
-            restarted.cgv.fetch_date = watcher.cgv.fetch_date
+            restarted.cgv.fetch_date = lambda _date: self._schedule_payload(0)
             restarted.cgv.fetch_seat_snapshot = watcher.cgv.fetch_seat_snapshot
             self.assertEqual(len(restarted.state.pending_deliveries()), 1)
 
@@ -1069,7 +2027,9 @@ class WatcherIntegrationTests(unittest.TestCase):
 
     def test_partial_seat_delivery_retries_without_repeating_for_others(self):
         with tempfile.TemporaryDirectory() as temporary:
-            config = make_config(Path(temporary))
+            config = dataclasses.replace(
+                make_config(Path(temporary)), seat_alert_repeat_minutes=60
+            )
             logger = logging.getLogger(f"watcher-partial-seat-{id(self)}")
             logger.handlers = [logging.NullHandler()]
             watcher = Watcher(config, logger=logger)
@@ -1138,10 +2098,13 @@ class WatcherIntegrationTests(unittest.TestCase):
 
             self.assertEqual(first.new_sessions, 1)
             self.assertEqual(second.new_sessions, 0)
-            self.assertEqual(sent, [])
+            # The seats-only subscriber hears about the seats on sale, but
+            # never about the opening itself.
+            self.assertEqual([chat for chat, _text in sent], ["2"])
+            self.assertIn("예매 가능 좌석", sent[0][1])
 
     def _watcher_with_two_seat_audiences(self, temporary, name):
-        """Two seat-alert subscribers: 'open-info' accepts unclassified, 'strict' does not."""
+        """Two seat subscribers: 'open-info' wants every seat, 'strict' only sweet ones."""
 
         config = make_config(Path(temporary))
         logger = logging.getLogger(f"watcher-{name}-{id(self)}")
@@ -1150,63 +2113,8 @@ class WatcherIntegrationTests(unittest.TestCase):
         watcher.state.remove_subscriber(config.telegram_chat_id)
         for chat_id in ("open-info", "strict"):
             watcher.state.add_subscriber(chat_id)
-        watcher.state.set_verified_seats_only("strict", True)
+        watcher.state.set_seat_selection("strict", SEAT_SELECTION_SWEET)
         return watcher
-
-    def test_unclassified_seat_change_skips_verified_only_subscriber(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            watcher = self._watcher_with_two_seat_audiences(temporary, "strict-seat")
-            remaining = {"count": 10}
-            watcher.cgv.fetch_date = lambda _date: self._schedule_payload(
-                remaining["count"]
-            )
-            # No A-row breakdown: CGV's detail response could not be classified,
-            # so the alert carries the "A열 여부 미확인" fallback.
-            watcher.cgv.fetch_seat_snapshot = lambda session: SeatSnapshot(
-                total=session.remaining_seats
-            )
-            sent = []
-            watcher.telegram.send_message = lambda text, **kwargs: sent.append(
-                (kwargs.get("chat_id"), text)
-            )
-
-            watcher.run_cycle()
-            sent.clear()
-            remaining["count"] = 9
-            result = watcher.run_cycle()
-
-            self.assertEqual(result.seat_changes, 1)
-            self.assertEqual({chat_id for chat_id, _ in sent}, {"open-info"})
-            self.assertIn("A열 여부 미확인", sent[0][1])
-
-    def test_classified_seat_change_reaches_verified_only_subscriber(self):
-        with tempfile.TemporaryDirectory() as temporary:
-            watcher = self._watcher_with_two_seat_audiences(temporary, "classified")
-            remaining = {"count": 10}
-            watcher.cgv.fetch_date = lambda _date: self._schedule_payload(
-                remaining["count"]
-            )
-            watcher.cgv.fetch_seat_snapshot = lambda session: SeatSnapshot(
-                total=session.remaining_seats,
-                usable=session.remaining_seats - 2,
-                mapped_total=session.remaining_seats,
-                available_rows=("B",),
-            )
-            sent = []
-            watcher.telegram.send_message = lambda text, **kwargs: sent.append(
-                (kwargs.get("chat_id"), text)
-            )
-
-            watcher.run_cycle()
-            sent.clear()
-            remaining["count"] = 9
-            result = watcher.run_cycle()
-
-            self.assertEqual(result.seat_changes, 1)
-            self.assertEqual(
-                {chat_id for chat_id, _ in sent}, {"open-info", "strict"}
-            )
-            self.assertNotIn("A열 여부 미확인", sent[0][1])
 
     def test_unclassified_seat_change_is_recorded_with_no_recipients(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -1236,12 +2144,12 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertEqual(third.seat_changes, 0)
             self.assertEqual(sent, [])
 
-    def test_seat_info_commands_change_and_report_preference(self):
+    def test_seat_selection_commands_change_and_report_sweet_preference(self):
         with tempfile.TemporaryDirectory() as temporary:
             config = dataclasses.replace(
                 make_config(Path(temporary)), subscriptions_enabled=True
             )
-            logger = logging.getLogger(f"watcher-seat-cmd-{id(self)}")
+            logger = logging.getLogger(f"watcher-seats-cmd-{id(self)}")
             logger.handlers = [logging.NullHandler()]
             watcher = Watcher(config, logger=logger)
             replies = []
@@ -1258,15 +2166,13 @@ class WatcherIntegrationTests(unittest.TestCase):
                 ]
 
             batches = [
-                batch(1, "/seat_verified", chat_id=555),
+                batch(1, "/seat_sweet", chat_id=555),
                 batch(2, "/start"),
-                batch(3, "/seat"),
-                batch(4, "/seat_verified@YongsanBot"),
-                batch(5, "/status"),
-                batch(6, "/seat 전체"),
-                batch(7, "/seat nonsense"),
-                batch(8, "/mode_open"),
-                batch(9, "/seat_verified"),
+                batch(3, "/seat_sweet@YongsanBot"),
+                batch(4, "/status"),
+                batch(5, "/seat_all"),
+                batch(6, "/seat_all"),
+                batch(7, "/seat"),
             ]
             watcher.telegram.get_updates = lambda **_kwargs: batches.pop(0)
             watcher.telegram.send_message = lambda text, **kwargs: replies.append(
@@ -1277,34 +2183,38 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertIn("구독 중이 아닙니다", replies[-1][1])
 
             watcher.sync_subscribers()
-            self.assertFalse(watcher.state.verified_seats_only("111222"))
+            self.assertEqual(
+                watcher.state.seat_selection("111222"), SEAT_SELECTION_ALL
+            )
 
             watcher.sync_subscribers()
-            self.assertIn("현재 잔여 좌석 알림 범위", replies[-1][1])
+            self.assertEqual(
+                watcher.state.seat_selection("111222"), SEAT_SELECTION_SWEET
+            )
+            self.assertIn("명당 좌석만", replies[-1][1])
 
             watcher.sync_subscribers()
-            self.assertTrue(watcher.state.verified_seats_only("111222"))
-            self.assertIn("A열 제외 좌석이 확인된 알림만", replies[-1][1])
+            self.assertIn("잔여 좌석 대상: 명당 좌석만", replies[-1][1])
 
             watcher.sync_subscribers()
-            self.assertIn("좌석 알림 범위:", replies[-1][1])
+            self.assertEqual(
+                watcher.state.seat_selection("111222"), SEAT_SELECTION_ALL
+            )
 
             watcher.sync_subscribers()
-            self.assertFalse(watcher.state.verified_seats_only("111222"))
+            self.assertIn("이미 이렇게 설정", replies[-1][1])
 
             watcher.sync_subscribers()
-            self.assertIn("알 수 없는 좌석 알림 범위", replies[-1][1])
-
-            # Switching to open-only alerts makes the seat preference inert, and
-            # the reply should say so rather than silently accepting it.
-            watcher.sync_subscribers()
-            watcher.sync_subscribers()
-            self.assertTrue(watcher.state.verified_seats_only("111222"))
-            self.assertIn("잔여 좌석 알림을 받지 않는 설정", replies[-1][1])
+            self.assertIn("현재 잔여 좌석 대상", replies[-1][1])
+            self.assertEqual(
+                watcher.state.seat_selection("111222"), SEAT_SELECTION_ALL
+            )
 
             reloaded = StateStore(config.state_file)
             reloaded.load()
-            self.assertTrue(reloaded.verified_seats_only("111222"))
+            self.assertEqual(
+                reloaded.seat_selection("111222"), SEAT_SELECTION_ALL
+            )
 
     def _cursor_watcher(self, temporary, name, **overrides):
         settings = {
@@ -1733,7 +2643,7 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertEqual(result.seat_changes, 1)
             self.assertEqual(len(sent), 2)
             self.assertIn("예매 오픈 감지", sent[0])
-            self.assertIn("잔여 좌석 변경", sent[1])
+            self.assertIn("예매 가능 좌석", sent[1])
 
     def test_seat_detail_runs_before_the_next_date_is_requested(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2056,7 +2966,9 @@ class WatcherIntegrationTests(unittest.TestCase):
         self.assertIn("회차 판정 3건", line)
         self.assertIn("07:00 400/624 제외·예매 마감", line)
         self.assertIn("19:00 412/624 발송·예매 오픈", line)
-        self.assertIn("22:00 5/624 보류·A열 여부 미확인", line)
+        # Five seats left used to be held back pending the row-A check; a
+        # booking-open alert no longer waits for one.
+        self.assertIn("22:00 5/624 발송·예매 오픈", line)
 
     def test_normal_runs_do_not_carry_the_per_showing_summary(self):
         now = _kst(dt.date(2026, 8, 13))
@@ -2145,22 +3057,26 @@ class WatcherIntegrationTests(unittest.TestCase):
             # Something moved, so the next look happens immediately.
             self.assertEqual(len(calls) - before, 1)
 
-    def test_a_showing_never_announced_keeps_retrying_every_cycle(self):
+    def test_an_unannounced_showing_is_sent_before_its_seats_are_read(self):
         with tempfile.TemporaryDirectory() as temporary:
             watcher, remaining, calls = self._unreadable_seat_map_watcher(
                 temporary, "unannounced", deferred_recheck_cycles=5
             )
             remaining["count"] = 5
+            sent = []
+            watcher.telegram.send_message = lambda text, **_kwargs: sent.append(
+                text
+            )
 
-            per_cycle = []
-            for _ in range(4):
-                before = len(calls)
-                watcher.run_cycle()
-                per_cycle.append(len(calls) - before)
+            first = watcher.run_cycle()
 
-            # It still owes the subscriber a booking-open alert, so the
-            # backoff must not apply to it.
-            self.assertEqual(per_cycle, [1, 1, 1, 1])
+            # Six seats or fewer used to be held back until the seat map could
+            # rule out row A. The booking-open alert now goes out on the
+            # schedule response alone, so no seat request happens at all.
+            self.assertEqual(calls, [])
+            self.assertEqual(first.new_sessions, 1)
+            self.assertEqual(len(sent), 1)
+            self.assertIn("예매 오픈 감지", sent[0])
 
     def _watcher_with_failing_subscriber(self, temporary, name, error, **overrides):
         settings = {
@@ -2252,8 +3168,9 @@ class WatcherIntegrationTests(unittest.TestCase):
                 watcher.run_cycle()
             peak = len(watcher.state.data["pending_deliveries"])
 
-            # No new alerts from here, so the queue has to drain instead of
-            # being retried forever.
+            # Selling out stops new alerts, so the queue has to drain instead
+            # of being retried forever.
+            remaining["count"] = 0
             for _ in range(5):
                 watcher.run_cycle()
 
@@ -2470,7 +3387,8 @@ class WatcherIntegrationTests(unittest.TestCase):
                 )
             watcher.state.set_alert_mode("2000", ALERT_MODE_OPEN_ONLY)
             watcher.state.set_alert_mode("2001", ALERT_MODE_SEATS_ONLY)
-            watcher.state.set_verified_seats_only("2002", True)
+            watcher.state.set_seat_selection("2002", SEAT_SELECTION_SWEET)
+            watcher.state.set_seat_selection("2003", SEAT_SELECTION_SWEET)
 
             replies = []
             watcher.telegram.send_message = lambda text, **kwargs: replies.append(
@@ -2494,7 +3412,8 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertIn("전체 5명", operator_reply)
             self.assertIn("신규 오픈만 — 1명", operator_reply)
             self.assertIn("잔여 좌석만 — 1명", operator_reply)
-            self.assertIn("A열 제외 좌석이 확인된 알림만 — 1명", operator_reply)
+            self.assertIn("모든 A열 제외 좌석 — 3명", operator_reply)
+            self.assertIn("명당 좌석만 — 2명", operator_reply)
 
             # A subscriber gets the generic reply, so the command stays hidden.
             send(2000, "/stats", 2)
@@ -2502,7 +3421,24 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertNotIn("구독 현황", replies[-1][1])
 
             send(int(config.telegram_chat_id), "/help", 3)
-            self.assertNotIn("stats", replies[-1][1])
+            help_reply = replies[-1][1]
+            self.assertNotIn("stats", help_reply)
+            for command in (
+                "/start -",
+                "/stop -",
+                "/status -",
+                "/mode -",
+                "/mode_all -",
+                "/mode_open -",
+                "/mode_seats -",
+                "/seat -",
+                "/seat_sweet -",
+                "/seat_sweet -",
+                "/desc -",
+                "/coffee -",
+                "/help -",
+            ):
+                self.assertIn(command, help_reply)
 
     def test_stats_counts_subscribers_stored_before_the_settings_existed(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2514,11 +3450,12 @@ class WatcherIntegrationTests(unittest.TestCase):
 
             self.assertEqual(breakdown["total"], 2)
             self.assertEqual(breakdown["modes"][ALERT_MODE_ALL], 2)
-            self.assertEqual(breakdown["verified_seats_only"], 0)
+            self.assertEqual(breakdown["seat_selections"][SEAT_SELECTION_ALL], 2)
+            self.assertEqual(breakdown["seat_selections"][SEAT_SELECTION_ALL], 2)
             self.assertEqual(breakdown["chat_types"]["group"], 1)
             self.assertEqual(breakdown["chat_types"]["unknown"], 1)
 
-    def test_welcome_says_no_setup_is_required(self):
+    def test_welcome_explains_optional_sweet_seat_setting(self):
         with tempfile.TemporaryDirectory() as temporary:
             config = dataclasses.replace(
                 make_config(Path(temporary)), subscriptions_enabled=True
@@ -2541,11 +3478,17 @@ class WatcherIntegrationTests(unittest.TestCase):
             watcher.sync_subscribers()
             welcome = replies[-1]
 
-            self.assertIn("따로 설정하실 것은 없습니다", welcome)
+            self.assertIn("🔔 기본 설정", welcome)
+            self.assertIn("신규 예매 오픈 + 예매 가능 좌석 알림", welcome)
+            self.assertIn("잔여 좌석은 모든 A열 제외 좌석", welcome)
+            self.assertIn("알림 종류 선택: /mode", welcome)
+            self.assertIn("잔여 좌석 대상 선택: /seat", welcome)
+            self.assertIn("명당 좌석만 받기: /seat_sweet", welcome)
+            self.assertIn("신규 예매 오픈은 좌석 설정과 관계없이 항상", welcome)
             # Listing every setting made a finished subscription look unfinished.
-            for command in ("/mode_all", "/mode_open", "/mode_seats", "/seat_"):
+            for command in ("/mode_all", "/mode_open", "/mode_seats", "/seat_all"):
                 self.assertNotIn(command, welcome)
-            self.assertLess(len(welcome.splitlines()), 10)
+            self.assertLess(len(welcome.splitlines()), 18)
 
     def test_desc_command_explains_bot_and_usage(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2581,9 +3524,31 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertIn("오디세이 예매 오픈", description)
             self.assertIn("오늘부터 28일", description)
             self.assertIn("A열만 남은 경우", description)
+            self.assertIn("⚙️ 기본 설정", description)
+            self.assertIn("/mode — 현재 설정과 선택 방법 확인", description)
+            self.assertIn(
+                "/mode_all — 신규 오픈과 예매 가능 좌석 모두 받기", description
+            )
+            self.assertIn("/mode_open — 신규 예매 오픈만", description)
+            self.assertIn("/mode_seats — 예매 가능 좌석만", description)
+            self.assertIn("/seat_all — 모든 A열 제외 좌석 알림 (기본)", description)
+            self.assertIn("/seat_sweet", description)
+            self.assertIn("Extremer: F16~29, G16~29", description)
+            self.assertIn("Experienced: H13~32, I13~32", description)
+            self.assertIn("SweetSpot: J11~34, K11~34, L11~34", description)
+            # The verified/unverified split is gone; one seat choice remains.
+            self.assertNotIn("/seat_verified", description)
+            self.assertNotIn("/seat_default", description)
+            self.assertIn("신규 예매 오픈 알림은 좌석 설정과 관계없이 항상", description)
             self.assertIn("/start — 알림 구독", description)
+            self.assertIn("명당만 원하면 /seat_sweet", description)
             self.assertIn("예매 바로가기 링크 열기", description)
             self.assertIn("/stop — 알림 해지", description)
+            self.assertIn("/status — 현재 구독 및 설정 확인", description)
+            self.assertIn("/desc — 봇 설명과 사용 방법", description)
+            self.assertIn("/coffee — 개발자에게 커피 후원", description)
+            self.assertIn("/help — 전체 명령어 보기", description)
+            self.assertLess(len(description), 4096)
 
     def test_coffee_command_shows_kofi_donation_link(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2698,6 +3663,10 @@ class WatcherIntegrationTests(unittest.TestCase):
                 usable=session.remaining_seats,
                 mapped_total=session.remaining_seats,
                 available_rows=("B",),
+                available_seats=tuple(
+                    ("B", str(number))
+                    for number in range(1, session.remaining_seats + 1)
+                ),
             )
             sent_messages = []
             watcher.telegram.send_message = (
@@ -2709,13 +3678,20 @@ class WatcherIntegrationTests(unittest.TestCase):
 
             self.assertEqual(first.new_sessions, 1)
             self.assertEqual(second.new_sessions, 0)
-            self.assertEqual(len(sent_messages), 1)
+            # One booking-open alert, then one availability alert once the
+            # seat map is read. The opening itself is never repeated.
+            self.assertEqual(len(sent_messages), 2)
+            self.assertIn("예매 오픈 감지", sent_messages[0])
+            self.assertIn("예매 가능 좌석", sent_messages[1])
             self.assertIn("📅 상영일: 2026-08-26 (수)", sent_messages[0])
             self.assertIn("━━━━━━━━━━━━━━━━━━━━", sent_messages[0])
             self.assertIn(
                 "상영 시작시간 14:30 — 100/624석",
                 sent_messages[0],
             )
+            # No seat map is read for a booking-open alert, so it carries the
+            # start time and the count and nothing about seat locations.
+            self.assertNotIn("잔여 좌석:", sent_messages[0])
             self.assertLess(
                 sent_messages[0].index("📅 상영일"),
                 sent_messages[0].index("영화: 오디세이"),
@@ -2727,7 +3703,7 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertNotIn("잔여좌석/총좌석:", sent_messages[0])
             self.assertTrue(config.state_file.exists())
 
-    def test_sends_one_alert_for_each_seat_count_change(self):
+    def test_sends_one_alert_per_cycle_while_seats_are_on_sale(self):
         with tempfile.TemporaryDirectory() as temporary:
             config = make_config(Path(temporary))
             logger = logging.getLogger(f"watcher-seat-change-{id(self)}")
@@ -2752,7 +3728,11 @@ class WatcherIntegrationTests(unittest.TestCase):
                 total=session.remaining_seats,
                 usable=session.remaining_seats - 2,
                 mapped_total=session.remaining_seats,
-                available_rows=("B",),
+                available_rows=("A", "B"),
+                available_seats=tuple(
+                    ("B", str(number))
+                    for number in range(1, session.remaining_seats - 1)
+                ),
             )
             sent_messages = []
             watcher.telegram.send_message = (
@@ -2763,13 +3743,24 @@ class WatcherIntegrationTests(unittest.TestCase):
             remaining["count"] = 9
             second = watcher.run_cycle()
             third = watcher.run_cycle()
+            remaining["count"] = 0
+            fourth = watcher.run_cycle()
 
             self.assertEqual(first.new_sessions, 1)
             self.assertEqual(second.seat_changes, 1)
-            self.assertEqual(third.seat_changes, 0)
-            self.assertEqual(len(sent_messages), 2)
+            # Still on sale, so it is announced again even though nothing
+            # moved -- the point of the alert is the seat, not the change.
+            self.assertEqual(third.seat_changes, 1)
+            self.assertEqual(fourth.seat_changes, 0)
+            self.assertEqual(len(sent_messages), 3)
             self.assertIn(
                 "잔여좌석/총좌석: 9/200석 (이전 10/200석)", sent_messages[1]
+            )
+            # The repeat has no previous count to contrast with.
+            self.assertIn("잔여좌석/총좌석: 9/200석\n", sent_messages[2])
+            self.assertIn(
+                "A열 제외 잔여 좌석: B1~7",
+                sent_messages[1],
             )
             self.assertIn("📅 상영일: 2026-08-26 (수)", sent_messages[1])
             self.assertLess(
@@ -2821,7 +3812,15 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertEqual(second.seat_changes, 0)
             self.assertEqual(second.suppressed_row_a_only, 1)
 
-    def test_suppresses_new_session_when_only_row_a_remains(self):
+    def test_a_new_showing_is_sent_before_row_a_can_be_ruled_out(self):
+        """Row A is not checked on a booking-open alert, by design.
+
+        The check costs one request per showing, and a showing that has just
+        opened has its whole auditorium free, so there is nothing to exclude.
+        Only a restart, which makes every showing look new again, can reach a
+        row-A-only showing here.
+        """
+
         with tempfile.TemporaryDirectory() as temporary:
             config = make_config(Path(temporary))
             logger = logging.getLogger(f"watcher-row-a-{id(self)}")
@@ -2841,22 +3840,33 @@ class WatcherIntegrationTests(unittest.TestCase):
                     }
                 ]
             }
-            watcher.cgv.fetch_seat_snapshot = lambda _session: SeatSnapshot(
-                total=2,
-                usable=0,
-                mapped_total=2,
-                available_rows=("A",),
-            )
+            seat_calls = []
+
+            def seat(_session):
+                seat_calls.append(_session.start_time)
+                return SeatSnapshot(
+                    total=2, usable=0, mapped_total=2, available_rows=("A",)
+                )
+
+            watcher.cgv.fetch_seat_snapshot = seat
             sent_messages = []
             watcher.telegram.send_message = (
                 lambda text, **_kwargs: sent_messages.append(text)
             )
 
-            result = watcher.run_cycle()
+            first = watcher.run_cycle()
 
-            self.assertEqual(sent_messages, [])
-            self.assertEqual(result.new_sessions, 0)
-            self.assertEqual(result.suppressed_row_a_only, 1)
+            self.assertEqual(seat_calls, [])
+            self.assertEqual(first.new_sessions, 1)
+            self.assertEqual(len(sent_messages), 1)
+
+            # The very next cycle reads the map, and from then on the row-A
+            # rule applies again: no further alert for this showing.
+            second = watcher.run_cycle()
+
+            self.assertEqual(seat_calls, ["14:30"])
+            self.assertEqual(second.new_sessions, 0)
+            self.assertEqual(len(sent_messages), 1)
 
     def test_defers_new_alert_after_seat_detail_error_then_retries(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2898,21 +3908,34 @@ class WatcherIntegrationTests(unittest.TestCase):
             first = watcher.run_cycle()
             session = BookingSession(date="2026-08-26", start_time="14:30")
             key = session.notification_key(site_no="0013", movie_no="30001323")
-            self.assertEqual(first.new_sessions, 0)
-            self.assertEqual(first.deferred_seat_details, 1)
-            self.assertEqual(first.seat_detail_errors, 1)
-            self.assertFalse(watcher.state.was_notified(key))
-            self.assertEqual(sent_messages, [])
+            # A seat request that cannot succeed no longer delays the alert,
+            # because the alert never waited for one.
+            self.assertEqual(first.new_sessions, 1)
+            self.assertEqual(first.seat_detail_errors, 0)
+            self.assertTrue(watcher.state.was_notified(key))
+            self.assertEqual(len(sent_messages), 1)
 
-            detail_available["value"] = True
+            # The baseline read is what now hits the failure, and it is the
+            # one that gets put on the backoff.
             second = watcher.run_cycle()
 
-            self.assertEqual(second.new_sessions, 1)
-            self.assertEqual(second.deferred_seat_details, 0)
+            self.assertEqual(second.new_sessions, 0)
+            self.assertEqual(second.seat_detail_errors, 1)
+            self.assertIn(key, watcher.state.data["deferred"])
             self.assertEqual(len(sent_messages), 1)
-            self.assertTrue(watcher.state.was_notified(key))
 
-    def test_alerts_new_session_with_seven_seats_after_detail_error(self):
+            # Backoff in effect: the next cycles coast instead of re-asking.
+            detail_available["value"] = True
+            seat_calls_before = second.seat_detail_errors
+            third = watcher.run_cycle()
+
+            self.assertEqual(third.seat_detail_errors, 0)
+            self.assertEqual(third.deferred_rechecks_skipped, 1)
+            self.assertIsNone(watcher.state.seat_snapshot(key).usable)
+            self.assertEqual(len(sent_messages), 1)
+            self.assertEqual(seat_calls_before, 1)
+
+    def test_a_new_session_alerts_without_asking_for_seat_detail(self):
         with tempfile.TemporaryDirectory() as temporary:
             config = make_config(Path(temporary))
             logger = logging.getLogger(f"watcher-fallback-new-{id(self)}")
@@ -2947,11 +3970,14 @@ class WatcherIntegrationTests(unittest.TestCase):
 
             self.assertEqual(result.new_sessions, 1)
             self.assertEqual(result.deferred_seat_details, 0)
-            self.assertEqual(result.seat_detail_errors, 1)
-            self.assertEqual(result.unclassified_fallback_alerts, 1)
+            # The failing seat request is never made, so it cannot be counted.
+            self.assertEqual(result.seat_detail_errors, 0)
             self.assertEqual(len(sent_messages), 1)
             self.assertIn("7/200석", sent_messages[0])
-            self.assertIn("A열 여부 미확인", sent_messages[0])
+            # No seat map was read, so the alert claims nothing about row A —
+            # neither a seat list nor the "unverified" warning that goes with
+            # falling back to the schedule total.
+            self.assertNotIn("A열", sent_messages[0])
             self.assertTrue(watcher.state.was_notified(key))
 
     def test_alerts_seat_change_with_seven_seats_after_detail_error(self):
@@ -3216,3 +4242,89 @@ class CgvClientTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class DocumentedCommandTests(unittest.TestCase):
+    """Every command a subscriber can see must actually do something."""
+
+    REPO = Path(__file__).resolve().parent.parent
+
+    def _handled_commands(self) -> set[str]:
+        source = (self.REPO / "watcher.py").read_text(encoding="utf-8")
+        return set(re.findall(r'"(/[a-z0-9_]+)"', source))
+
+    def test_botfather_list_only_registers_commands_that_exist(self):
+        development = (self.REPO / "DEVELOPMENT.md").read_text(encoding="utf-8")
+        block = development.split("`/setcommands`")[1].split("```")[1]
+        listed = {
+            f"/{line.split(' - ')[0].strip()}"
+            for line in block.splitlines()
+            if " - " in line
+        }
+
+        self.assertTrue(listed, "BotFather 목록을 찾지 못했습니다")
+        # A command in the menu that the bot ignores answers with the generic
+        # "unknown command" reply, which reads as the bot being broken.
+        self.assertEqual(listed - self._handled_commands(), set())
+
+    def test_readme_table_only_lists_commands_that_exist(self):
+        readme = (self.REPO / "README.md").read_text(encoding="utf-8")
+        listed = set(re.findall(r"^\| `(/[a-z0-9_]+)` \|", readme, re.MULTILINE))
+
+        self.assertTrue(listed, "README 명령어 표를 찾지 못했습니다")
+        self.assertEqual(listed - self._handled_commands(), set())
+
+    def _botfather_commands(self) -> list[str]:
+        development = (self.REPO / "DEVELOPMENT.md").read_text(encoding="utf-8")
+        block = development.split("`/setcommands`")[1].split("```")[1]
+        return [
+            f"/{line.split(' - ')[0].strip()}"
+            for line in block.splitlines()
+            if " - " in line
+        ]
+
+    def test_readme_lists_the_registered_commands_in_the_same_order(self):
+        readme = (self.REPO / "README.md").read_text(encoding="utf-8")
+        table = readme.split("| 명령어 | 기능 |")[1].split("\n\n")[0]
+        listed = re.findall(r"^\| `(/[a-z0-9_]+)` \|", table, re.MULTILINE)
+
+        # Subscribers see the BotFather menu and the README table side by
+        # side; a different order or a missing entry reads as a broken bot.
+        self.assertEqual(listed, self._botfather_commands())
+
+    def test_help_matches_the_registered_commands(self):
+        source = (self.REPO / "watcher.py").read_text(encoding="utf-8")
+        block = source.split('"🎬 CGV 용산 IMAX 알림 봇\\n\\n"')[1].split(
+            "elif command"
+        )[0]
+        listed = re.findall(r'"(/[a-z0-9_]+) -', block)
+
+        self.assertEqual(listed, self._botfather_commands())
+
+    def test_documented_settings_exist_in_the_code(self):
+        source = (self.REPO / "watcher.py").read_text(encoding="utf-8")
+        known = set(re.findall(r'value\("([A-Z_0-9]+)"', source))
+
+        for name, pattern in (
+            ("DEVELOPMENT.md", r"`([A-Z_][A-Z_0-9]{4,})`"),
+            (".env.example", r"^#?\s*([A-Z_][A-Z_0-9]{4,})="),
+        ):
+            documented = set(
+                re.findall(
+                    pattern,
+                    (self.REPO / name).read_text(encoding="utf-8"),
+                    re.MULTILINE,
+                )
+            )
+            self.assertTrue(documented, f"{name}에서 설정값을 찾지 못했습니다")
+            self.assertEqual(
+                documented - known, set(), f"{name}에 없는 설정이 적혀 있습니다"
+            )
+
+    def test_the_operator_command_stays_out_of_public_lists(self):
+        development = (self.REPO / "DEVELOPMENT.md").read_text(encoding="utf-8")
+        readme = (self.REPO / "README.md").read_text(encoding="utf-8")
+        block = development.split("`/setcommands`")[1].split("```")[1]
+
+        self.assertNotIn("stats", block)
+        self.assertNotIn("| `/stats` |", readme)
