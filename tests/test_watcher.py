@@ -21,7 +21,15 @@ from watcher import (
     ALERT_SEATS,
     ALERT_SEATS_SWEET,
     ALERT_SEATS_UNCLASSIFIED,
+    ALERT_NOTICE,
     ALERT_SYSTEM,
+    ADMIN_NOTICE_COMMAND,
+    ADMIN_NOTICE_SEND_COMMAND,
+    ADMIN_STATS_COMMAND,
+    FORWARD_MAX_CHARS,
+    FORWARD_MAX_PER_HOUR,
+    NOTICE_DRAFT_TTL_MINUTES,
+    STATS_MAX_CHARS,
     SCAN_MODE_CURSOR,
     SCAN_MODE_FULL,
     MIN_SEATS_DEFAULT,
@@ -35,6 +43,7 @@ from watcher import (
     SeatSnapshot,
     StateStore,
     PENDING_DELIVERY_TTL_HOURS,
+    TELEGRAM_POLL_BACKOFF_MAX_SECONDS,
     TelegramError,
     TimezoneFormatter,
     Watcher,
@@ -635,7 +644,9 @@ class AlertModeStateTests(unittest.TestCase):
 
             self.assertEqual(store.subscriber_ids_for(ALERT_OPEN), ("1", "2"))
             self.assertEqual(store.subscriber_ids_for(ALERT_SEATS), ("1", "3"))
-            self.assertEqual(store.subscriber_ids_for(ALERT_SYSTEM), ("1", "2", "3"))
+            # Fetch failures are routed by the watcher to the operator, so
+            # the subscriber list has nobody for them.
+            self.assertEqual(store.subscriber_ids_for(ALERT_SYSTEM), ())
 
     def test_subscriber_stored_before_the_feature_accepts_unclassified(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -925,9 +936,7 @@ class MinimumSeatsTests(unittest.TestCase):
             self.assertEqual(
                 watcher.state.subscriber_ids_for(ALERT_OPEN), ("pair",)
             )
-            self.assertEqual(
-                watcher.state.subscriber_ids_for(ALERT_SYSTEM), ("pair",)
-            )
+            self.assertEqual(watcher.state.subscriber_ids_for(ALERT_SYSTEM), ())
 
     def _run_seat_levels(self, watcher, levels):
         usable = {"n": levels[0]}
@@ -1592,6 +1601,20 @@ class ConfigTests(unittest.TestCase):
             self.assertEqual(query["movNo"], "30001323")
             self.assertEqual(query["scnYmd"], "20260826")
 
+    def test_booking_url_uses_the_configured_theater_name(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = dataclasses.replace(
+                make_config(Path(temporary)),
+                site_no="0074",
+                site_name="왕십리",
+            )
+            session = BookingSession(date="2026-08-26", start_time="14:30")
+            url = booking_url_for_session(session, config)
+            query = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(url).query))
+
+            self.assertEqual(query["siteNo"], "0074")
+            self.assertEqual(query["siteNm"], "왕십리")
+
     def test_railway_environment_works_without_dotenv_and_uses_volume(self):
         with tempfile.TemporaryDirectory() as temporary:
             project_dir = Path(temporary)
@@ -1753,6 +1776,73 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertEqual(result.rate_limited_requests, 1)
             self.assertEqual(result.seat_detail_errors, 1)
             self.assertEqual(result.seat_detail_skipped, 2)
+
+    def test_command_polling_backs_off_while_telegram_is_unreachable(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = dataclasses.replace(
+                make_config(Path(temporary)), subscriptions_enabled=True
+            )
+            logger = logging.getLogger(f"poll-backoff-{id(self)}")
+            records = []
+
+            class Capture(logging.Handler):
+                def emit(self, record):
+                    records.append((record.levelname, record.getMessage()))
+
+            logger.handlers = [Capture()]
+            logger.setLevel(logging.INFO)
+            watcher = Watcher(config, logger=logger)
+            watcher.telegram.send_message = lambda *_args, **_kwargs: None
+
+            polls = {"count": 0}
+
+            def get_updates(**_kwargs):
+                polls["count"] += 1
+                if polls["count"] <= 5:
+                    raise TelegramError("Telegram 구독 명령 조회 오류: HTTP 502")
+                return []
+
+            watcher.telegram.get_updates = get_updates
+
+            waits = []
+            stop = threading.Event()
+
+            def fake_wait(timeout=None):
+                waits.append(timeout)
+                if len(waits) >= 7:
+                    stop.set()
+                return stop.is_set()
+
+            stop.wait = fake_wait
+            run_command_loop(watcher, stop)
+
+            # Doubling from the poll interval up to the ceiling, then straight
+            # back to normal once Telegram answers again.
+            self.assertEqual(waits, [4, 8, 16, 32, 60, 2, 2])
+            self.assertLessEqual(max(waits), TELEGRAM_POLL_BACKOFF_MAX_SECONDS)
+            # One line for the outage, one for the recovery — not one per poll.
+            self.assertEqual(
+                [level for level, _message in records], ["WARNING", "INFO"]
+            )
+            self.assertIn("연속 5회 실패 후 정상화", records[1][1])
+
+    def test_a_failed_poll_leaves_the_update_offset_alone(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = dataclasses.replace(
+                make_config(Path(temporary)), subscriptions_enabled=True
+            )
+            logger = logging.getLogger(f"poll-offset-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger)
+            watcher.state.set_telegram_update_offset(41)
+            watcher.telegram.get_updates = lambda **_kwargs: (
+                _ for _ in ()
+            ).throw(TelegramError("Telegram 구독 명령 조회 오류: HTTP 502"))
+
+            self.assertFalse(watcher.sync_subscribers())
+            # Telegram only drops an update once it is fetched with a higher
+            # offset, so a failed poll must not consume anything.
+            self.assertEqual(watcher.state.telegram_update_offset, 41)
 
     def test_start_and_stop_commands_persist_subscribers(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -2904,7 +2994,9 @@ class WatcherIntegrationTests(unittest.TestCase):
             # so a crash mid-cycle cannot resend what already went out.
             self.assertEqual(seen_on_disk, [0, 1, 2])
 
-    def _run_cycle_capturing(self, level, *, times, now=None):
+    def _run_cycle_capturing(
+        self, level, *, times, now=None, snapshot=None, cycles=1
+    ):
         """Run one cycle at the given log level and return the emitted records."""
 
         records = []
@@ -2939,7 +3031,9 @@ class WatcherIntegrationTests(unittest.TestCase):
                 ]
             }
             watcher.cgv.fetch_seat_snapshot = lambda session: (
-                SeatSnapshot(total=session.remaining_seats)
+                snapshot
+                if snapshot is not None
+                else SeatSnapshot(total=session.remaining_seats)
                 if session.remaining_seats <= 6
                 else SeatSnapshot(
                     total=session.remaining_seats,
@@ -2948,7 +3042,12 @@ class WatcherIntegrationTests(unittest.TestCase):
                     available_rows=("B",),
                 )
             )
-            watcher.run_cycle()
+            for index in range(cycles):
+                # The first cycle only announces the opening; a seat alert
+                # needs the showing to be known already.
+                if index:
+                    records.clear()
+                watcher.run_cycle()
         return records
 
     def test_verbose_runs_summarise_every_showing_in_one_line(self):
@@ -3210,7 +3309,13 @@ class WatcherIntegrationTests(unittest.TestCase):
         for error in transient:
             self.assertFalse(error.recipient_gone, error.description)
 
-    def test_fetch_error_alert_reaches_every_alert_mode(self):
+    def test_fetch_error_alert_goes_only_to_the_operator(self):
+        """Nobody but the operator can act on a CGV outage.
+
+        The watcher retries the failed dates by itself, so a subscriber
+        would get an alarming message about something that fixes itself.
+        """
+
         with tempfile.TemporaryDirectory() as temporary:
             watcher = self._watcher_with_three_alert_modes(temporary, "error-fanout")
 
@@ -3225,8 +3330,30 @@ class WatcherIntegrationTests(unittest.TestCase):
 
             watcher.run_cycle()
 
-            self.assertEqual({chat_id for chat_id, _ in sent}, {"1", "2", "3"})
+            self.assertEqual(
+                [chat_id for chat_id, _ in sent],
+                [str(watcher.config.telegram_chat_id)],
+            )
             self.assertIn("CGV 감시 조회 오류", sent[0][1])
+
+    def test_the_operator_hears_about_an_outage_after_unsubscribing(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._watcher_with_three_alert_modes(temporary, "error-solo")
+            operator = str(watcher.config.telegram_chat_id)
+            watcher.state.remove_subscriber(operator)
+
+            watcher.cgv.fetch_date = lambda _date: (_ for _ in ()).throw(
+                FetchError("CGV 연결 실패: 테스트")
+            )
+            sent = []
+            watcher.telegram.send_message = lambda text, **kwargs: sent.append(
+                kwargs.get("chat_id")
+            )
+
+            watcher.run_cycle()
+
+            # It is addressed to whoever runs the bot, not to a subscription.
+            self.assertEqual(sent, [operator])
 
     def test_run_cycle_prunes_records_for_shows_that_already_played(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -3373,6 +3500,360 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertEqual(len(counted("leave")), 2)
             self.assertFalse(watcher.state.is_subscribed("4242"))
 
+    def _forwarding_watcher(self, temporary, name):
+        config = dataclasses.replace(
+            make_config(Path(temporary)), subscriptions_enabled=True
+        )
+        logger = logging.getLogger(f"watcher-{name}-{id(self)}")
+        logger.handlers = [logging.NullHandler()]
+        watcher = Watcher(config, logger=logger)
+        watcher.state.add_subscriber(
+            "7061234567", chat_type="private", label="홍길동"
+        )
+        sent = []
+        watcher.telegram.send_message = lambda text, **kwargs: sent.append(
+            (str(kwargs.get("chat_id")), text)
+        )
+        return watcher, sent
+
+    @staticmethod
+    def _incoming(watcher, chat_id, text, update_id, **chat_fields):
+        watcher.telegram.get_updates = lambda **_kwargs: [
+            {
+                "update_id": update_id,
+                "message": {
+                    "text": text,
+                    "chat": {"id": int(chat_id), "type": "private", **chat_fields},
+                },
+            }
+        ]
+        watcher.sync_subscribers()
+
+    def test_only_a_real_delivery_logs_a_전송_line(self):
+        """An unclassified seat map used to get an INFO line of its own.
+
+        It read like a decision to send while sitting one line above the
+        actual send, so a log reader saw two lines for one message and
+        neither of them said plainly that anything went out.
+        """
+
+        now = _kst(dt.date(2026, 8, 13))
+        with patch.object(Config, "local_now", return_value=now):
+            records = self._run_cycle_capturing(
+                logging.INFO,
+                times=[("2200", 8)],
+                snapshot=SeatSnapshot(
+                    total=8, usable=2, mapped_total=3, available_rows=("A", "B")
+                ),
+                cycles=2,
+            )
+
+        delivered = [
+            message for level, message in records if message.startswith("전송:")
+        ]
+        self.assertEqual(len(delivered), 1)
+        self.assertIn("⚠️A열 여부 미확인", delivered[0])
+        self.assertIn("성공", delivered[0])
+        self.assertEqual(
+            [m for _l, m in records if m.startswith("A열 여부 미확인")], []
+        )
+
+    def test_a_plain_message_reaches_the_operator_and_is_acknowledged(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher, sent = self._forwarding_watcher(temporary, "forward")
+            operator = str(watcher.config.telegram_chat_id)
+
+            self._incoming(
+                watcher, "7061234567", "알림 너무 많이 와요", 1, first_name="홍길동"
+            )
+
+            relayed = [text for chat, text in sent if chat == operator]
+            self.assertEqual(len(relayed), 1)
+            self.assertIn("💬 구독자 메시지", relayed[0])
+            self.assertIn("7061234567", relayed[0])
+            self.assertIn("홍길동", relayed[0])
+            self.assertIn("알림 너무 많이 와요", relayed[0])
+            # Silence would read as the bot being broken.
+            acks = [text for chat, text in sent if chat == "7061234567"]
+            self.assertEqual(len(acks), 1)
+            self.assertIn("운영자에게 전달했습니다", acks[0])
+
+    def test_a_non_subscriber_message_is_marked_as_such(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher, sent = self._forwarding_watcher(temporary, "forward-guest")
+            operator = str(watcher.config.telegram_chat_id)
+
+            self._incoming(watcher, "9990001111", "이거 무료인가요?", 1)
+
+            relayed = next(text for chat, text in sent if chat == operator)
+            self.assertIn("구독 안 함", relayed)
+
+    def test_commands_are_handled_rather_than_forwarded(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher, sent = self._forwarding_watcher(temporary, "forward-cmd")
+            operator = str(watcher.config.telegram_chat_id)
+
+            self._incoming(watcher, "7061234567", "/status", 1)
+
+            self.assertEqual([text for chat, text in sent if chat == operator], [])
+            self.assertIn("구독 중입니다", sent[-1][1])
+
+    def test_one_chat_cannot_fill_the_operator_inbox(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher, sent = self._forwarding_watcher(temporary, "forward-flood")
+            operator = str(watcher.config.telegram_chat_id)
+
+            for index in range(FORWARD_MAX_PER_HOUR + 5):
+                self._incoming(watcher, "9990001111", f"스팸 {index}", index + 1)
+
+            # The bot is public, so anyone can type into it all day.
+            relayed = [text for chat, text in sent if chat == operator]
+            self.assertEqual(len(relayed), FORWARD_MAX_PER_HOUR)
+
+    def test_a_very_long_message_is_trimmed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher, sent = self._forwarding_watcher(temporary, "forward-long")
+            operator = str(watcher.config.telegram_chat_id)
+
+            self._incoming(watcher, "7061234567", "가" * (FORWARD_MAX_CHARS + 50), 1)
+
+            relayed = next(text for chat, text in sent if chat == operator)
+            self.assertIn("뒷부분 50자 생략", relayed)
+            self.assertLess(len(relayed), FORWARD_MAX_CHARS + 200)
+
+    def test_the_operators_own_message_is_not_echoed_back(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher, sent = self._forwarding_watcher(temporary, "forward-self")
+            operator = str(watcher.config.telegram_chat_id)
+
+            self._incoming(watcher, operator, "혼잣말", 1)
+
+            self.assertEqual(sent, [])
+
+    def test_a_reply_reaches_one_chat_and_names_who_it_reached(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher, sent = self._forwarding_watcher(temporary, "reply")
+            self._incoming(
+                watcher, "7061234567", "알림 너무 많아요", 1, first_name="홍길동"
+            )
+            sent.clear()
+
+            reply = watcher._handle_reply_command("7061234567 /count_2 써보세요")
+
+            self.assertEqual(
+                sent, [("7061234567", "💬 운영자 답장\n\n/count_2 써보세요")]
+            )
+            # The id came from a relayed message, so a typo is the risk; the
+            # confirmation names the recipient to make one obvious.
+            self.assertIn("7061234567", reply)
+            self.assertIn("홍길동", reply)
+            self.assertNotIn("모르는 대상", reply)
+
+    def test_a_reply_to_an_unknown_id_is_flagged(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher, sent = self._forwarding_watcher(temporary, "reply-unknown")
+
+            reply = watcher._handle_reply_command("9999999999 안녕하세요")
+
+            self.assertEqual(len(sent), 1)
+            self.assertIn("모르는 대상", reply)
+
+    def test_a_reply_needs_a_chat_id_and_a_message(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher, sent = self._forwarding_watcher(temporary, "reply-usage")
+
+            for body in ("", "7061234567", "홍길동 안녕하세요"):
+                with self.subTest(body=body or "빈 입력"):
+                    reply = watcher._handle_reply_command(body)
+                    self.assertEqual(sent, [])
+                    self.assertIn("/reply <chat_id> 보낼 내용", reply)
+
+    def test_a_reply_to_a_blocked_chat_clears_the_subscription(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher, _sent = self._forwarding_watcher(temporary, "reply-blocked")
+
+            def blocked(_text, chat_id=None, **_kwargs):
+                raise TelegramError(
+                    "Telegram 전송 오류: HTTP 403",
+                    status_code=403,
+                    description="bot was blocked by the user",
+                )
+
+            watcher.telegram.send_message = blocked
+            reply = watcher._handle_reply_command("7061234567 안녕하세요")
+
+            self.assertIn("구독 목록에서 정리했습니다", reply)
+            self.assertFalse(watcher.state.is_subscribed("7061234567"))
+
+    def test_the_reply_command_answers_the_operator_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher, sent = self._forwarding_watcher(temporary, "reply-admin")
+
+            self._incoming(watcher, "999111", "/reply 7061234567 남의 답장", 1)
+
+            # It reaches the unknown-command reply, and relays nothing.
+            self.assertEqual([chat for chat, _text in sent], ["999111"])
+            self.assertIn("사용 가능한 명령어", sent[-1][1])
+
+    def _notice_watcher(self, temporary, name):
+        config = dataclasses.replace(
+            make_config(Path(temporary)), subscriptions_enabled=True
+        )
+        logger = logging.getLogger(f"watcher-{name}-{id(self)}")
+        logger.handlers = [logging.NullHandler()]
+        watcher = Watcher(config, logger=logger)
+        for chat_id in ("구독자1", "구독자2"):
+            watcher.state.add_subscriber(chat_id)
+        return watcher
+
+    def test_a_notice_is_previewed_before_anyone_receives_it(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._notice_watcher(temporary, "notice-preview")
+            sent = []
+            watcher.telegram.send_message = lambda text, **kwargs: sent.append(
+                (str(kwargs.get("chat_id")), text)
+            )
+            operator = str(watcher.config.telegram_chat_id)
+
+            reply, _changed = watcher._handle_notice_command(
+                ADMIN_NOTICE_COMMAND, "설정을 바꿔보세요"
+            )
+
+            # Drafting must not reach a single subscriber.
+            self.assertEqual(sent, [])
+            self.assertIn("아직 아무에게도 가지 않았습니다", reply)
+            self.assertIn("설정을 바꿔보세요", reply)
+            self.assertIn("수신 대상 3명", reply)
+
+            watcher._handle_notice_command(ADMIN_NOTICE_SEND_COMMAND, "")
+
+            self.assertEqual(
+                sorted(chat for chat, _text in sent),
+                sorted([operator, "구독자1", "구독자2"]),
+            )
+            self.assertTrue(
+                all(text.startswith("📢 공지") for _chat, text in sent)
+            )
+            self.assertTrue(all("설정을 바꿔보세요" in t for _c, t in sent))
+
+    def test_a_notice_cannot_be_sent_twice(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._notice_watcher(temporary, "notice-once")
+            sent = []
+            watcher.telegram.send_message = lambda text, **kwargs: sent.append(
+                text
+            )
+
+            watcher._handle_notice_command(ADMIN_NOTICE_COMMAND, "한 번만")
+            watcher._handle_notice_command(ADMIN_NOTICE_SEND_COMMAND, "")
+            after_first = len(sent)
+            reply, _changed = watcher._handle_notice_command(
+                ADMIN_NOTICE_SEND_COMMAND, ""
+            )
+
+            self.assertEqual(len(sent), after_first)
+            self.assertIn("보낼 공지가 없습니다", reply)
+
+    def test_a_stale_notice_draft_is_dropped_rather_than_sent(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._notice_watcher(temporary, "notice-stale")
+            sent = []
+            watcher.telegram.send_message = lambda text, **kwargs: sent.append(
+                text
+            )
+
+            watcher._handle_notice_command(ADMIN_NOTICE_COMMAND, "오래된 초안")
+            text, drafted_at = watcher._notice_draft
+            watcher._notice_draft = (
+                text,
+                drafted_at - dt.timedelta(minutes=NOTICE_DRAFT_TTL_MINUTES + 1),
+            )
+            reply, _changed = watcher._handle_notice_command(
+                ADMIN_NOTICE_SEND_COMMAND, ""
+            )
+
+            self.assertEqual(sent, [])
+            self.assertIn("취소했습니다", reply)
+            self.assertIsNone(watcher._notice_draft)
+
+    def test_notice_commands_answer_the_operator_only(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._notice_watcher(temporary, "notice-admin")
+            replies = []
+            watcher.telegram.send_message = lambda text, **kwargs: replies.append(
+                (str(kwargs.get("chat_id")), text)
+            )
+
+            def send(chat_id, text, update_id):
+                watcher.telegram.get_updates = lambda **_kwargs: [
+                    {
+                        "update_id": update_id,
+                        "message": {
+                            "text": text,
+                            "chat": {"id": chat_id, "type": "private"},
+                        },
+                    }
+                ]
+                watcher.sync_subscribers()
+
+            send(999111, f"{ADMIN_NOTICE_COMMAND} 아무나 보내는 공지", 1)
+
+            self.assertIn("사용 가능한 명령어", replies[-1][1])
+            self.assertIsNone(watcher._notice_draft)
+
+            send(999111, ADMIN_NOTICE_SEND_COMMAND, 2)
+            self.assertIn("사용 가능한 명령어", replies[-1][1])
+
+    def test_a_queued_notice_retry_survives_the_eligibility_check(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher = self._notice_watcher(temporary, "notice-retry")
+            operator = str(watcher.config.telegram_chat_id)
+            watcher.state.queue_pending_delivery(
+                operator, "⚠️ CGV 감시 조회 오류", ALERT_SYSTEM
+            )
+            watcher.state.queue_pending_delivery("구독자1", "📢 공지", ALERT_NOTICE)
+            resent = []
+            watcher.telegram.send_message = lambda text, **kwargs: resent.append(
+                str(kwargs.get("chat_id"))
+            )
+
+            watcher._retry_pending_deliveries()
+
+            # ALERT_SYSTEM has no subscribers by design; resolving its retries
+            # against the subscriber list would silently discard them.
+            self.assertEqual(sorted(resent), sorted([operator, "구독자1"]))
+            self.assertEqual(watcher.state.pending_deliveries(), ())
+
+    def test_a_long_subscriber_list_is_trimmed_not_dropped(self):
+        for label in ("", "용아맥 오디세이 취소표 대기방입니다 여기서 기다려요"):
+            with self.subTest(label=label or "이름 없음"), \
+                    tempfile.TemporaryDirectory() as temporary:
+                config = make_config(Path(temporary))
+                logger = logging.getLogger(f"watcher-stats-cap-{id(self)}")
+                logger.handlers = [logging.NullHandler()]
+                watcher = Watcher(config, logger=logger)
+                for index in range(80):
+                    watcher.state.add_subscriber(
+                        f"-100{7061234567 + index}",
+                        chat_type="supergroup",
+                        label=label,
+                    )
+
+                message = watcher._subscriber_stats_message()
+
+                # Telegram rejects a message past 4096 characters, which would
+                # lose the totals at the top along with the list.
+                self.assertLessEqual(len(message), STATS_MAX_CHARS)
+                self.assertIn("전체 81명", message)
+                self.assertRegex(message, r"… 외 \d+명")
+                # A long group title costs several times a bare chat id, so the
+                # trim point moves with the content rather than a fixed count.
+                listed = len(re.findall(r"^\d+\. ", message, re.MULTILINE))
+                self.assertGreater(listed, 0)
+                self.assertEqual(
+                    int(re.search(r"… 외 (\d+)명", message).group(1)), 81 - listed
+                )
+
     def test_stats_command_answers_the_operator_only(self):
         with tempfile.TemporaryDirectory() as temporary:
             config = dataclasses.replace(
@@ -3407,7 +3888,7 @@ class WatcherIntegrationTests(unittest.TestCase):
                 ]
                 watcher.sync_subscribers()
 
-            send(int(config.telegram_chat_id), "/stats", 1)
+            send(int(config.telegram_chat_id), ADMIN_STATS_COMMAND, 1)
             operator_reply = replies[-1][1]
             self.assertIn("전체 5명", operator_reply)
             self.assertIn("신규 오픈만 — 1명", operator_reply)
@@ -3415,10 +3896,23 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertIn("모든 A열 제외 좌석 — 3명", operator_reply)
             self.assertIn("명당 좌석만 — 2명", operator_reply)
 
+            # Every subscriber is listed with the settings that decide what
+            # they receive, not just the totals.
+            self.assertIn("📋 구독자 목록", operator_reply)
+            for index in range(4):
+                self.assertIn(str(2000 + index), operator_reply)
+            self.assertIn(
+                "신규 오픈만 · 모든 A열 제외 좌석 · 1석부터 모두", operator_reply
+            )
+
             # A subscriber gets the generic reply, so the command stays hidden.
-            send(2000, "/stats", 2)
+            send(2000, ADMIN_STATS_COMMAND, 2)
             self.assertIn("사용 가능한 명령어", replies[-1][1])
             self.assertNotIn("구독 현황", replies[-1][1])
+
+            # The old spelling is not a command any more.
+            send(int(config.telegram_chat_id), "/stats", 3)
+            self.assertIn("사용 가능한 명령어", replies[-1][1])
 
             send(int(config.telegram_chat_id), "/help", 3)
             help_reply = replies[-1][1]
@@ -3542,7 +4036,9 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertIn("신규 예매 오픈 알림은 좌석 설정과 관계없이 항상", description)
             self.assertIn("/start — 알림 구독", description)
             self.assertIn("명당만 원하면 /seat_sweet", description)
-            self.assertIn("예매 바로가기 링크 열기", description)
+            self.assertIn(
+                "영화·극장·날짜가 선택된 예매 바로가기 링크 열기", description
+            )
             self.assertIn("/stop — 알림 해지", description)
             self.assertIn("/status — 현재 구독 및 설정 확인", description)
             self.assertIn("/desc — 봇 설명과 사용 방법", description)
@@ -4321,10 +4817,23 @@ class DocumentedCommandTests(unittest.TestCase):
                 documented - known, set(), f"{name}에 없는 설정이 적혀 있습니다"
             )
 
+    def test_the_landing_page_only_advertises_real_commands(self):
+        page = (self.REPO / "docs" / "index.html").read_text(encoding="utf-8")
+        listed = set(re.findall(r"<code>(/[a-z0-9_]+)</code>", page))
+
+        self.assertTrue(listed, "소개 페이지에서 명령어를 찾지 못했습니다")
+        self.assertEqual(listed - self._handled_commands(), set())
+        # The page is what a stranger reads before installing anything, so the
+        # two promises the bot must never break belong in the drift check too.
+        self.assertIn("자동 예매나 좌석 선점 기능은 <strong>없습니다.</strong>", page)
+        self.assertIn("요구하지도 저장하지도 않습니다", page)
+
     def test_the_operator_command_stays_out_of_public_lists(self):
         development = (self.REPO / "DEVELOPMENT.md").read_text(encoding="utf-8")
         readme = (self.REPO / "README.md").read_text(encoding="utf-8")
         block = development.split("`/setcommands`")[1].split("```")[1]
 
-        self.assertNotIn("stats", block)
-        self.assertNotIn("| `/stats` |", readme)
+        # Tied to the constant so a rename cannot quietly publish the command.
+        self.assertNotIn(ADMIN_STATS_COMMAND.lstrip("/"), block)
+        self.assertNotIn(f"| `{ADMIN_STATS_COMMAND}` |", readme)
+        self.assertNotIn(ADMIN_STATS_COMMAND, self._botfather_commands())

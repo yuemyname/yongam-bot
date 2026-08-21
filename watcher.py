@@ -41,6 +41,8 @@ DEFAULT_SITE_NAME = "용산아이파크몰"
 UNCLASSIFIED_ALERT_MIN_SEATS = 7
 STATE_VERSION = 13
 TELEGRAM_BROADCAST_WORKERS = 4
+# Ceiling for the command-poll backoff while Telegram is unreachable.
+TELEGRAM_POLL_BACKOFF_MAX_SECONDS = 60
 # Printed once per cycle so a long log can be read cycle by cycle.
 CYCLE_SEPARATOR = "─" * 60
 # Telegram descriptions that mean the chat is permanently unreachable.
@@ -74,7 +76,12 @@ ALERT_SEATS_SWEET = "seats_sweet"
 # A seat-change alert CGV's detail response could not classify.  It reaches the
 # seat-alert subscribers who did not ask for verified seat information only.
 ALERT_SEATS_UNCLASSIFIED = "seats_unclassified"
+# A CGV fetch failure.  Operator-only: a subscriber can do nothing about it,
+# and the watcher retries the failed dates on its own within a cycle or two.
 ALERT_SYSTEM = "system"
+# An announcement the operator typed.  Everyone subscribed gets it, whatever
+# they set /mode to — it is not one of the alerts those settings filter.
+ALERT_NOTICE = "notice"
 
 # Per-subscriber alert preference.  Subscribers stored before this feature have
 # no saved mode and fall back to DEFAULT_ALERT_MODE, preserving old behaviour.
@@ -120,8 +127,53 @@ MODE_GUIDE = (
     "/mode_seats - 잔여 좌석만"
 )
 
-# Operator-only. Deliberately left out of /help and the BotFather command list.
-ADMIN_STATS_COMMAND = "/stats"
+# Operator-only. Deliberately left out of /help and the BotFather command list,
+# and spelled so a subscriber does not land on it by guessing.
+ADMIN_STATS_COMMAND = "/statss"
+# Operator-only broadcast.  Two steps on purpose: a typo here reaches every
+# subscriber at once and cannot be taken back.
+ADMIN_NOTICE_COMMAND = "/notice"
+ADMIN_NOTICE_SEND_COMMAND = "/notice_send"
+# Answering one chat, as opposed to the whole list.
+ADMIN_REPLY_COMMAND = "/reply"
+ADMIN_COMMANDS = {
+    ADMIN_STATS_COMMAND,
+    ADMIN_NOTICE_COMMAND,
+    ADMIN_NOTICE_SEND_COMMAND,
+    ADMIN_REPLY_COMMAND,
+}
+# A draft goes stale rather than waiting around to be sent by accident.
+NOTICE_DRAFT_TTL_MINUTES = 10
+# Plain-text messages are relayed to the operator.  The bot is public, so one
+# chat is capped per hour and a long message is trimmed.
+FORWARD_MAX_PER_HOUR = 5
+FORWARD_MAX_CHARS = 500
+# Recent senders, so a reply can name who it reached even before they
+# subscribe.  In memory: a restart just loses the convenience.
+FORWARD_RECENT_SENDERS = 200
+REPLY_HEADER = "💬 운영자 답장"
+REPLY_GUIDE = (
+    "구독자 한 명에게 답장합니다.\n"
+    "사용법: /reply <chat_id> 보낼 내용\n\n"
+    "chat_id 는 '💬 구독자 메시지' 알림 첫 줄에 있습니다.\n"
+    "예: /reply 7061234567 /count_2 로 바꾸시면 알림이 줄어요."
+)
+# Marks the message as something a person wrote, not one of the alerts.
+NOTICE_HEADER = "📢 공지"
+NOTICE_GUIDE = (
+    "공지를 구독자 전원에게 보냅니다.\n"
+    "사용법: /notice 보낼 내용\n\n"
+    "먼저 미리보기가 나오고, /notice_send 로 확인해야 실제로 전송됩니다.\n\n"
+    "알림이 잦다는 얘기가 나올 때 쓸 문구 예시입니다. 그대로 복사해서 쓰세요.\n\n"
+    "/notice 알림이 너무 자주 오면 아래처럼 줄일 수 있어요.\n"
+    "• /count_2 — 2석 이상 남았을 때만 받기\n"
+    "• /seat_sweet — 중앙 명당 구역에 자리가 있을 때만 받기\n"
+    "• /mode_open — 새 회차 오픈 알림만 받기\n"
+    "지금 설정은 /status 로 확인할 수 있어요."
+)
+# The reply carries every subscriber and Telegram rejects a message past 4096
+# characters, so the list is trimmed to fit rather than losing the whole reply.
+STATS_MAX_CHARS = 3900
 # Preferred seats for cancellation-ticket alerts.  Booking-open alerts remain
 # unfiltered because detecting a newly opened showing is the bot's top priority.
 SEAT_SELECTION_ALL = "all"
@@ -338,6 +390,7 @@ class Config:
     booking_url: str
     company_code: str
     site_no: str
+    site_name: str
     movie_no: str
     movie_label: str
     rtctl_scope_code: str
@@ -471,6 +524,7 @@ class Config:
             booking_url=value("CGV_BOOKING_URL", DEFAULT_BOOKING_URL),
             company_code=value("CGV_COMPANY_CODE", "A420"),
             site_no=value("CGV_SITE_NO", "0013"),
+            site_name=value("CGV_SITE_NAME", DEFAULT_SITE_NAME),
             movie_no=value("CGV_MOVIE_NO", "30001323"),
             movie_label=value("MOVIE_LABEL", "오디세이"),
             rtctl_scope_code=value("CGV_RTCTL_SCOPE_CODE", "08"),
@@ -1492,6 +1546,28 @@ class StateStore:
         with self._lock:
             return str(chat_id) in self.data["subscribers"]
 
+    def subscriber_details(self) -> tuple[dict[str, Any], ...]:
+        """Every subscriber with the settings that decide what they receive."""
+
+        with self._lock:
+            chat_ids = tuple(str(chat_id) for chat_id in self.data["subscribers"])
+            records = []
+            for chat_id in chat_ids:
+                record = self.data["subscribers"].get(chat_id)
+                stored = record if isinstance(record, Mapping) else {}
+                records.append(
+                    {
+                        "chat_id": chat_id,
+                        "label": str(stored.get("label") or ""),
+                        "chat_type": str(stored.get("chat_type") or ""),
+                        "subscribed_at": str(stored.get("subscribed_at") or ""),
+                        "alert_mode": self.alert_mode(chat_id),
+                        "seat_selection": self.seat_selection(chat_id),
+                        "min_seats": self.min_seats(chat_id),
+                    }
+                )
+            return tuple(records)
+
     def alert_mode(self, chat_id: str) -> str:
         """Return a subscriber's alert preference, defaulting to everything."""
 
@@ -1843,8 +1919,11 @@ class StateStore:
                 return True
             return minimum <= seats_available
 
-        if category == ALERT_SYSTEM:
+        if category == ALERT_NOTICE:
             return self.subscriber_ids()
+        if category == ALERT_SYSTEM:
+            # Routed by the caller, which knows who the operator is.
+            return ()
         if category == ALERT_SEATS_UNCLASSIFIED:
             # Sweetness cannot be judged without a readable row, so an
             # unclassified alert only ever concerns whole-auditorium
@@ -2073,7 +2152,7 @@ def _alert_date_banner(date_text: str) -> str:
 
 
 def booking_url_for_session(session: BookingSession, config: Config) -> str:
-    """Build a CGV booking URL with movie, theater, and date preselected."""
+    """Build a CGV booking URL with every shareable selection preselected."""
 
     split = urllib.parse.urlsplit(config.booking_url)
     query = dict(urllib.parse.parse_qsl(split.query, keep_blank_values=True))
@@ -2081,7 +2160,7 @@ def booking_url_for_session(session: BookingSession, config: Config) -> str:
         {
             "coCd": config.company_code,
             "siteNo": config.site_no,
-            "siteNm": DEFAULT_SITE_NAME,
+            "siteNm": config.site_name,
             "movNo": config.movie_no,
             "scnYmd": session.date.replace("-", ""),
         }
@@ -2104,10 +2183,13 @@ def _booking_footer(
     for session in sessions:
         links.setdefault(session.date, booking_url_for_session(session, config))
     if len(links) == 1:
-        lines = [f"예매 바로가기: {next(iter(links.values()))}"]
+        lines = [
+            "🎟️ 예매 바로가기 (영화·극장·날짜 선택됨): "
+            f"{next(iter(links.values()))}"
+        ]
     else:
         lines = [
-            f"예매 바로가기 ({show_date}): {url}"
+            f"🎟️ 예매 바로가기 ({show_date} · 영화·극장·날짜 선택됨): {url}"
             for show_date, url in links.items()
         ]
     return "\n\n" + "\n".join(lines)
@@ -2253,7 +2335,7 @@ def seat_change_message(
         "💺 CGV 예매 가능 좌석",
         _alert_date_banner(session.date),
         f"영화: {config.movie_label} ({config.movie_no})",
-        f"극장: 용산아이파크몰 ({config.site_no})",
+        f"극장: {config.site_name} ({config.site_no})",
         "",
         f"상영 시작시간: {session.start_time}",
         f"잔여좌석/총좌석: {ratio}",
@@ -2276,7 +2358,13 @@ def seat_change_message(
         lines.append(seat_line)
     if current.uses_unclassified_fallback:
         lines.append("⚠️ A열 여부 미확인 · 전체 잔여 수 기준 알림")
-    lines.extend(["", f"예매 바로가기: {booking_url_for_session(session, config)}"])
+    lines.extend(
+        [
+            "",
+            "🎟️ 예매 바로가기 (영화·극장·날짜 선택됨): "
+            f"{booking_url_for_session(session, config)}",
+        ]
+    )
     return "\n".join(lines)
 
 
@@ -2316,7 +2404,7 @@ def message_chunks(
             + _alert_date_banner(show_date)
             + "\n"
             + f"영화: {config.movie_label} ({config.movie_no})\n"
-            + f"극장: 용산아이파크몰 ({config.site_no})\n\n"
+            + f"극장: {config.site_name} ({config.site_no})\n\n"
             + "\n".join(lines)
             + _booking_footer(date_sessions, config)
         )
@@ -2423,6 +2511,12 @@ class Watcher:
         self._last_cgv_request_finished_at: float | None = None
         # Cycle 0 always sweeps the full window; a cursor scan runs in between.
         self._cycle_index = 0
+        self._command_poll_failures = 0
+        # Drafted announcement awaiting confirmation; in memory only, so a
+        # restart drops it rather than sending something the operator forgot.
+        self._notice_draft: tuple[str, dt.datetime] | None = None
+        self._forwarded_at: dict[str, list[dt.datetime]] = {}
+        self._recent_senders: dict[str, str] = {}
         self.state.load()
         if not self.state.subscribers_initialized:
             self.state.initialize_subscribers(config.telegram_chat_id)
@@ -2625,22 +2719,40 @@ class Watcher:
     def _mark_cgv_request_finished(self) -> None:
         self._last_cgv_request_finished_at = time.monotonic()
 
+    def _operator_recipients(self) -> tuple[str, ...]:
+        """The one chat that gets fetch-failure notices, if it is configured.
+
+        Deliberately not gated on subscription: this is an operations notice
+        addressed to whoever runs the bot, not something anyone opted into.
+        """
+
+        operator = str(self.config.telegram_chat_id or "").strip()
+        return (operator,) if operator else ()
+
     def _broadcast_message(
         self,
         text: str,
         *,
         category: str = ALERT_SYSTEM,
         seats_available: int | None = None,
+        recipients: Sequence[str] | None = None,
     ) -> tuple[int, int, int]:
         """Send to subscribers opted in to ``category``.
 
         The returned total counts only those recipients, so callers that gate
         state updates on delivery still advance when nobody wants this
         category (total == 0) instead of retrying forever.
+
+        ``recipients`` addresses named chats instead, for a message that is
+        not a subscription at all.
         """
 
-        subscriber_ids = self.state.subscriber_ids_for(
-            category, seats_available=seats_available
+        subscriber_ids = (
+            tuple(recipients)
+            if recipients is not None
+            else self.state.subscriber_ids_for(
+                category, seats_available=seats_available
+            )
         )
         delivered = 0
         failed = 0
@@ -2715,7 +2827,13 @@ class Watcher:
         ):
             chat_id = record["chat_id"]
             category = record["category"]
-            eligible = set(self.state.subscriber_ids_for(category))
+            # ALERT_SYSTEM has no subscribers by design — it is addressed to
+            # the operator — so ask the same source the original send used.
+            eligible = set(
+                self._operator_recipients()
+                if category == ALERT_SYSTEM
+                else self.state.subscriber_ids_for(category)
+            )
             if chat_id not in eligible:
                 changed = self.state.remove_pending_delivery(key) or changed
                 continue
@@ -2815,7 +2933,212 @@ class Watcher:
                 f"• {MIN_SEATS_LABELS[minimum]} — "
                 f"{stats['min_seats'][minimum]}명"
             )
+
+        records = self.state.subscriber_details()
+        if records:
+            lines.append("")
+            lines.append("📋 구독자 목록")
+            # Budget by characters, not by a subscriber count: one group with a
+            # long title costs several times what a bare chat id does, and
+            # overshooting loses the whole message including the totals above.
+            budget = STATS_MAX_CHARS - len("\n".join(lines)) - len("\n… 외 999명")
+            listed = 0
+            for record in records:
+                kind = chat_labels.get(record["chat_type"] or "unknown", "미상")
+                parts = [record["chat_id"], kind]
+                if record["label"]:
+                    parts.insert(1, record["label"])
+                if joined := self._local_join_date(record["subscribed_at"]):
+                    parts.append(joined)
+                entry = (
+                    f"{listed + 1}. "
+                    + " · ".join(parts)
+                    + "\n   "
+                    + " · ".join(
+                        (
+                            ALERT_MODE_LABELS[record["alert_mode"]],
+                            SEAT_SELECTION_LABELS[record["seat_selection"]],
+                            MIN_SEATS_LABELS[record["min_seats"]],
+                        )
+                    )
+                )
+                if len(entry) + 1 > budget:
+                    break
+                budget -= len(entry) + 1
+                lines.append(entry)
+                listed += 1
+            if listed < len(records):
+                lines.append(f"… 외 {len(records) - listed}명")
         return "\n".join(lines)
+
+    def _forward_to_operator(
+        self, chat: Mapping[str, Any], chat_id: str, text: str
+    ) -> None:
+        """Relay a subscriber's plain-text message to the operator."""
+
+        operator = self._operator_recipients()
+        if not text or not operator or chat_id in operator:
+            return
+        # The bot is public, so anyone can type into it.  Cap each chat per
+        # hour rather than letting one person fill the operator's inbox.
+        now = self.config.local_now()
+        recent = [
+            seen
+            for seen in self._forwarded_at.get(chat_id, ())
+            if now - seen < dt.timedelta(hours=1)
+        ]
+        if len(recent) >= FORWARD_MAX_PER_HOUR:
+            self._forwarded_at[chat_id] = recent
+            self.logger.info(
+                "메시지 전달 생략: chat_id=%s 가 1시간 안에 %d건을 넘겼습니다.",
+                chat_id,
+                FORWARD_MAX_PER_HOUR,
+            )
+            return
+        self._forwarded_at[chat_id] = [*recent, now]
+
+        body = text[:FORWARD_MAX_CHARS]
+        if len(text) > FORWARD_MAX_CHARS:
+            body += f"\n… (뒷부분 {len(text) - FORWARD_MAX_CHARS}자 생략)"
+        who = [chat_id]
+        label = str(
+            chat.get("title") or chat.get("username") or chat.get("first_name") or ""
+        )
+        if label:
+            who.append(label)
+        if not self.state.is_subscribed(chat_id):
+            who.append("구독 안 함")
+        if len(self._recent_senders) >= FORWARD_RECENT_SENDERS:
+            self._recent_senders.pop(next(iter(self._recent_senders)), None)
+        self._recent_senders[chat_id] = label
+        self._broadcast_message(
+            "💬 구독자 메시지\n"
+            + " · ".join(who)
+            + "\n━━━━━━━━━━━━━━━━━━━━\n"
+            + body,
+            category=ALERT_SYSTEM,
+            recipients=operator,
+        )
+        # Silence would read as the bot being broken, and the sender has no
+        # way to know a person will see this.
+        try:
+            self.telegram.send_message(
+                "메시지를 운영자에게 전달했습니다. 답장이 늦을 수 있어요.\n"
+                "사용법은 /help, 설정은 /status 로 확인하실 수 있습니다.",
+                chat_id=chat_id,
+            )
+        except TelegramError as exc:
+            self.logger.warning("메시지 수신 확인 답장 실패: %s", exc)
+
+    def _handle_reply_command(self, body: str) -> str:
+        """Answer one chat by id, the way the relayed message reports it."""
+
+        target, _, message = body.partition(" ")
+        target = target.strip()
+        message = message.strip()
+        if not target or not message:
+            return REPLY_GUIDE
+        # Telegram chat ids are integers, negative for groups.  Catching a
+        # mistyped id here beats sending someone else's answer to a stranger.
+        if not re.fullmatch(r"-?\d+", target):
+            return (
+                f"'{target[:40]}' 은 chat_id 형식이 아닙니다."
+                f"\n\n{REPLY_GUIDE}"
+            )
+        if target in self._operator_recipients():
+            return "자기 자신에게는 보내지 않습니다."
+
+        try:
+            self.telegram.send_message(
+                f"{REPLY_HEADER}\n\n{message}", chat_id=target
+            )
+        except TelegramError as exc:
+            if exc.recipient_gone:
+                self._drop_unreachable_subscriber(target, exc)
+                return f"보낼 수 없는 상대입니다. 구독 목록에서 정리했습니다.\n{exc}"
+            self.logger.warning("답장 실패: chat_id=%s (%s)", target, exc)
+            return f"전송에 실패했습니다. 다시 시도해 주세요.\n{exc}"
+
+        # Name the recipient back, so a wrong id shows up immediately.
+        who = self._recent_senders.get(target, "")
+        if not who:
+            record = self.state.subscriber_details()
+            who = next(
+                (r["label"] for r in record if r["chat_id"] == target), ""
+            )
+        known = self.state.is_subscribed(target) or target in self._recent_senders
+        description = " · ".join(
+            part for part in (target, who, "" if known else "⚠️ 모르는 대상") if part
+        )
+        self.logger.info("답장 전송: chat_id=%s", target)
+        return f"✅ 답장을 보냈습니다.\n{description}"
+
+    def _handle_notice_command(
+        self, command: str, body: str
+    ) -> tuple[str, bool]:
+        """Draft, preview, and send an announcement to every subscriber."""
+
+        if command == ADMIN_NOTICE_SEND_COMMAND:
+            draft = self._notice_draft
+            if draft is None:
+                return ("보낼 공지가 없습니다. /notice 로 먼저 작성하세요.", False)
+            text, drafted_at = draft
+            age = self.config.local_now() - drafted_at
+            if age > dt.timedelta(minutes=NOTICE_DRAFT_TTL_MINUTES):
+                self._notice_draft = None
+                return (
+                    f"작성한 지 {NOTICE_DRAFT_TTL_MINUTES}분이 지나 취소했습니다."
+                    " /notice 로 다시 작성하세요.",
+                    False,
+                )
+            delivered, failed, total = self._broadcast_message(
+                text, category=ALERT_NOTICE
+            )
+            self._notice_draft = None
+            self.logger.info(
+                "공지 발송: 대상 %d명, 성공 %d명, 실패 %d명",
+                total,
+                delivered,
+                failed,
+            )
+            return (
+                f"✅ 공지를 보냈습니다.\n대상 {total}명 · 성공 {delivered}명"
+                f" · 실패 {failed}명"
+                + ("\n실패한 분에게는 다음 주기에 다시 시도합니다." if failed else ""),
+                False,
+            )
+
+        if not body:
+            self._notice_draft = None
+            return (NOTICE_GUIDE, False)
+
+        text = f"{NOTICE_HEADER}\n\n{body}"
+        self._notice_draft = (text, self.config.local_now())
+        recipients = len(self.state.subscriber_ids_for(ALERT_NOTICE))
+        return (
+            "미리보기 — 아직 아무에게도 가지 않았습니다.\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"{text}\n"
+            "━━━━━━━━━━━━━━━━━━━━\n"
+            f"수신 대상 {recipients}명\n\n"
+            f"보내려면 {ADMIN_NOTICE_SEND_COMMAND}\n"
+            f"고치려면 {ADMIN_NOTICE_COMMAND} 로 다시 작성\n"
+            f"{NOTICE_DRAFT_TTL_MINUTES}분 안에 보내지 않으면 취소됩니다.",
+            False,
+        )
+
+    def _local_join_date(self, stored: str) -> str:
+        """The subscription date in the operator's timezone, or "" if unusable."""
+
+        try:
+            moment = dt.datetime.fromisoformat(stored)
+        except ValueError:
+            return ""
+        if moment.tzinfo is None:
+            moment = moment.replace(tzinfo=dt.timezone.utc)
+        return moment.astimezone(ZoneInfo(self.config.timezone_name)).strftime(
+            "%m-%d"
+        )
 
     def _handle_mode_command(
         self, chat_id: str, command: str, argument: str
@@ -2925,18 +3248,33 @@ class Watcher:
             return (f"🎫 이미 이렇게 설정되어 있습니다.\n→ {label}{note}", False)
         return (f"✅ 예매 가능 최소 좌석을 변경했습니다.\n→ {label}{note}", True)
 
-    def sync_subscribers(self) -> None:
-        """Apply Telegram /start and /stop commands to the persistent list."""
+    def sync_subscribers(self) -> bool:
+        """Apply Telegram /start and /stop commands to the persistent list.
+
+        Returns False when Telegram could not be reached, so the caller can
+        slow down instead of hammering an API that is already failing.
+        """
 
         if self.dry_run or not self.config.subscriptions_enabled:
-            return
+            return True
         try:
             updates = self.telegram.get_updates(
                 offset=self.state.telegram_update_offset
             )
         except TelegramError as exc:
-            self.logger.warning("%s", exc)
-            return
+            # One line per outage, not one per poll.  Nothing is lost: the
+            # offset only advances on a successful fetch, so every pending
+            # command is still queued on Telegram's side.
+            self._command_poll_failures += 1
+            if self._command_poll_failures == 1:
+                self.logger.warning("%s", exc)
+            return False
+        if self._command_poll_failures:
+            self.logger.info(
+                "Telegram 명령 조회 복구: 연속 %d회 실패 후 정상화",
+                self._command_poll_failures,
+            )
+            self._command_poll_failures = 0
 
         # Any incoming update advances the offset and so has to be saved, but
         # only an actual join or leave is worth an INFO line — otherwise every
@@ -2961,13 +3299,19 @@ class Watcher:
             if not isinstance(chat, Mapping) or chat.get("id") is None:
                 continue
             text = str(message.get("text") or "").strip()
+            chat_id = str(chat["id"])
             if not text.startswith("/"):
+                # Somebody wrote a sentence, not a command.  Relay it: the
+                # bot is public, and a question typed here would otherwise
+                # vanish into silence.
+                self._forward_to_operator(chat, chat_id, text)
                 continue
 
-            chat_id = str(chat["id"])
             fields = text.split()
             command = fields[0].lower().split("@", 1)[0]
             argument = fields[1].lower() if len(fields) > 1 else ""
+            # An announcement body is prose: keep its case and spacing.
+            body = text.split(None, 1)[1].strip() if len(fields) > 1 else ""
             label = str(
                 chat.get("title")
                 or chat.get("username")
@@ -3054,12 +3398,17 @@ class Watcher:
                     chat_id, command, argument
                 )
                 state_changed = state_changed or min_seats_changed
-            elif command == ADMIN_STATS_COMMAND and chat_id == str(
+            elif command in ADMIN_COMMANDS and chat_id == str(
                 self.config.telegram_chat_id
             ):
-                # Anyone else falls through to the unknown-command reply, so the
-                # command is not advertised to subscribers at all.
-                reply = self._subscriber_stats_message()
+                # Anyone else falls through to the unknown-command reply, so
+                # these are not advertised to subscribers at all.
+                if command == ADMIN_STATS_COMMAND:
+                    reply = self._subscriber_stats_message()
+                elif command == ADMIN_REPLY_COMMAND:
+                    reply = self._handle_reply_command(body)
+                else:
+                    reply, _changed = self._handle_notice_command(command, body)
             elif command == "/help":
                 reply = (
                     "🎬 CGV 용산 IMAX 알림 봇\n\n"
@@ -3123,7 +3472,7 @@ class Watcher:
                     "📌 사용 방법\n"
                     "1. /start — 알림 구독\n"
                     "2. 명당만 원하면 /seat_sweet (선택 사항)\n"
-                    "3. 알림이 오면 예매 바로가기 링크 열기\n"
+                    "3. 영화·극장·날짜가 선택된 예매 바로가기 링크 열기\n"
                     "4. CGV 화면에서 IMAX 버튼 선택 후 예매\n\n"
                     "📋 기타 명령어\n"
                     "• /stop — 알림 해지\n"
@@ -3156,6 +3505,7 @@ class Watcher:
                 "Telegram 구독자 변경: 현재 %d명",
                 len(self.state.subscriber_ids()),
             )
+        return True
 
     def _record_verdicts(
         self,
@@ -3606,17 +3956,20 @@ class Watcher:
 
             if current.uses_unclassified_fallback:
                 tally.unclassified_fallback_alerts += 1
-                self.logger.info(
-                    "A열 여부 미확인 알림 허용: %s 잔여 7석 이상입니다.",
-                    _session_line(session),
-                )
+            # Row A could not be ruled out, so say so on the line that reports
+            # the send rather than on one of its own: a line that is not a
+            # delivery should not read like one.
+            unclassified = (
+                " ⚠️A열 여부 미확인" if current.uses_unclassified_fallback else ""
+            )
 
             tally.seat_changes += 1
             if self.dry_run:
                 self.logger.info(
-                    "드라이런 예매 가능 좌석: %s (%d석)",
+                    "드라이런 예매 가능 좌석: %s (%d석)%s",
                     _session_line(session),
                     current.total,
+                    unclassified,
                 )
                 continue
             all_category = (
@@ -3670,9 +4023,10 @@ class Watcher:
                 verdicts[key] = f"발송·예매 가능 {current.total}석"
                 tally.dirty = True
                 self.logger.info(
-                    "전송: 예매 가능 좌석 %s (%d석), 성공 %d명, 실패 %d명",
+                    "전송: 예매 가능 좌석 %s (%d석)%s, 성공 %d명, 실패 %d명",
                     _session_line(session),
                     current.total,
+                    unclassified,
                     delivered,
                     failed,
                 )
@@ -3793,7 +4147,9 @@ class Watcher:
                     + "감시기는 계속 실행되며 자동 대기 후 다시 시도합니다."
                 )
                 delivered, _failed, total = self._broadcast_message(
-                    error_text, category=ALERT_SYSTEM
+                    error_text,
+                    category=ALERT_SYSTEM,
+                    recipients=self._operator_recipients(),
                 )
                 if delivered or _failed or total == 0:
                     self.state.mark_error_notified(fingerprint)
@@ -3889,12 +4245,23 @@ def rate_limit_backoff_seconds(config: Config, consecutive_cycles: int) -> int:
 def run_command_loop(watcher: Watcher, stop_event: threading.Event) -> None:
     """Keep Telegram commands responsive without delaying CGV requests."""
 
+    base_delay = max(1, watcher.config.telegram_command_poll_seconds)
+    delay = base_delay
     while not stop_event.is_set():
         try:
-            watcher.sync_subscribers()
+            reachable = watcher.sync_subscribers()
         except Exception:
             watcher.logger.exception("Telegram 명령 처리 중 예상하지 못한 오류")
-        stop_event.wait(watcher.config.telegram_command_poll_seconds)
+            reachable = False
+        # Polling every two seconds through a Telegram outage buys nothing —
+        # the commands stay queued either way — and a few hundred failed
+        # requests an hour is how a bot earns a rate limit of its own.
+        delay = (
+            base_delay
+            if reachable
+            else min(delay * 2, TELEGRAM_POLL_BACKOFF_MAX_SECONDS)
+        )
+        stop_event.wait(delay)
 
 
 def configure_logging(config: Config, *, verbose: bool = False) -> logging.Logger:
@@ -4023,7 +4390,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             client.send_message(
                 "✅ CGV 감시기 Telegram 연결 테스트 성공\n"
-                f"대상: {config.movie_label} / 용산아이파크몰 IMAX"
+                f"대상: {config.movie_label} / {config.site_name} IMAX"
             )
         except TelegramError as exc:
             logger.error("%s", exc)
