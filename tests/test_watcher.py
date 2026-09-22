@@ -5,6 +5,7 @@ import json
 import logging
 import os
 import re
+import signal
 from pathlib import Path
 import tempfile
 import threading
@@ -24,6 +25,7 @@ from watcher import (
     ALERT_SEATS_UNCLASSIFIED,
     ALERT_NOTICE,
     ALERT_SYSTEM,
+    ADMIN_CGV_RESUME_COMMAND,
     ADMIN_NOTICE_COMMAND,
     ADMIN_NOTICE_SEND_COMMAND,
     ADMIN_STATS_COMMAND,
@@ -43,6 +45,7 @@ from watcher import (
     BookingSession,
     CgvClient,
     Config,
+    CycleResult,
     FetchError,
     SeatSnapshot,
     StateStore,
@@ -59,6 +62,7 @@ from watcher import (
     _seat_snapshot_changed,
     extract_seat_snapshot,
     extract_sessions,
+    main,
     rate_limit_backoff_seconds,
     run_command_loop,
 )
@@ -1707,11 +1711,60 @@ class ConfigTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as temporary:
             config = make_config(Path(temporary))
 
-            self.assertEqual(rate_limit_backoff_seconds(config, 0), 60)
+            self.assertEqual(rate_limit_backoff_seconds(config, 0), 120)
             self.assertEqual(rate_limit_backoff_seconds(config, 1), 1800)
             self.assertEqual(rate_limit_backoff_seconds(config, 2), 3600)
             self.assertEqual(rate_limit_backoff_seconds(config, 3), 7200)
             self.assertEqual(rate_limit_backoff_seconds(config, 4), 7200)
+
+    def test_repeated_forbidden_cycles_wait_a_flat_backoff_without_escalating(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = dataclasses.replace(
+                make_config(Path(temporary)), dynamic_date_window=True
+            )
+            self.assertEqual(config.poll_interval_seconds, 120)
+            # Default is a long, flat 30 minutes: a 403 judges the source
+            # network, and polling every two minutes keeps that judgement warm.
+            self.assertEqual(config.forbidden_backoff_seconds, 1800)
+            for backoff, expected_starts in (
+                (1800, [0.0, 1805.0, 3610.0, 5415.0]),
+                (120, [0.0, 125.0, 250.0, 375.0]),
+            ):
+                with self.subTest(backoff=backoff):
+                    self._assert_forbidden_cycle_starts(
+                        dataclasses.replace(config, forbidden_backoff_seconds=backoff),
+                        expected_starts,
+                    )
+
+    def _assert_forbidden_cycle_starts(self, config, expected_starts):
+        now = [0.0]
+        cycle_starts = []
+        signal_handlers = {}
+
+        def run_cycle():
+            cycle_starts.append(now[0])
+            now[0] += 5.0  # Time spent reading CGV is not cooldown time.
+            if len(cycle_starts) == 4:
+                signal_handlers[signal.SIGTERM](signal.SIGTERM, None)
+                return CycleResult(1, 0, 0, 0)
+            return CycleResult(0, 1, 0, 0, forbidden_requests=1)
+
+        def advance(seconds):
+            now[0] += seconds
+
+        with (
+            patch("watcher.Config.from_env_file", return_value=config),
+            patch("watcher.configure_logging"),
+            patch("watcher.Watcher") as factory,
+            patch("watcher.signal.signal", side_effect=signal_handlers.__setitem__),
+            patch("watcher.time.monotonic", side_effect=lambda: now[0]),
+            patch("watcher.time.sleep", side_effect=advance),
+        ):
+            factory.return_value.run_cycle.side_effect = run_cycle
+            self.assertEqual(main([]), 0)
+
+        self.assertEqual(cycle_starts, expected_starts)
+        factory.return_value.stop_delivery_worker.assert_called_once()
 
 
 class LoggingTests(unittest.TestCase):
@@ -1770,6 +1823,31 @@ class WatcherIntegrationTests(unittest.TestCase):
 
             self.assertEqual(result.failed_dates, 1)
             self.assertEqual(result.rate_limited_requests, 1)
+            self.assertEqual(result.schedule_skipped_dates, 2)
+            self.assertEqual(attempted_dates, [dt.date(2026, 8, 26)])
+
+    def test_stops_all_remaining_schedule_requests_after_first_forbidden(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            config = dataclasses.replace(
+                make_config(Path(temporary)), target_end=dt.date(2026, 8, 28)
+            )
+            logger = logging.getLogger(f"watcher-forbidden-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger, dry_run=True)
+            attempted_dates = []
+
+            def fail_with_forbidden(show_date):
+                attempted_dates.append(show_date)
+                raise FetchError(
+                    "CGV가 자동 조회를 차단했습니다(HTTP 403)."
+                )
+
+            watcher.cgv.fetch_date = fail_with_forbidden
+            result = watcher.run_cycle()
+
+            self.assertEqual(result.failed_dates, 1)
+            self.assertEqual(result.forbidden_requests, 1)
+            self.assertEqual(result.rate_limited_requests, 0)
             self.assertEqual(result.schedule_skipped_dates, 2)
             self.assertEqual(attempted_dates, [dt.date(2026, 8, 26)])
 
@@ -4936,6 +5014,54 @@ class CgvClientTests(unittest.TestCase):
             self.assertEqual(created.call_count, 1)
             self.assertEqual(connection.requests, 2)
 
+    def test_a_403_names_which_side_blocked_the_request(self):
+        cases = [
+            (
+                b"<html>\xeb\xb9\x84\xec\xa0\x95\xec\x83\x81\xec\xa0\x81\xec\x9c\xbc\xeb\xa1\x9c CGV\xec\x97\x90 \xec\xa0\x91\xec\x86\x8d</html>",
+                {"Server": "nginx"},
+                ["CGV 자체 차단 페이지", "server=nginx"],
+                ["cf-ray"],
+            ),
+            (
+                b"<html>Attention Required! | Cloudflare</html>",
+                {"Server": "cloudflare", "CF-RAY": "8d1-ICN"},
+                ["Cloudflare 차단 페이지", "server=cloudflare", "cf-ray 있음"],
+                ["8d1-ICN"],  # the ray id itself is not echoed
+            ),
+        ]
+        for body, headers, expected, absent in cases:
+            class FakeResponse:
+                status = 403
+
+                def read(self, _limit):
+                    return body
+
+                def getheader(self, name, default=""):
+                    return headers.get(name, default)
+
+            class FakeConnection:
+                def request(self, *_args, **_kwargs):
+                    return None
+
+                def getresponse(self):
+                    return FakeResponse()
+
+            with self.subTest(expected=expected[0]):
+                with tempfile.TemporaryDirectory() as temporary:
+                    client = CgvClient(make_config(Path(temporary)))
+                    with patch(
+                        "watcher.http.client.HTTPSConnection",
+                        return_value=FakeConnection(),
+                    ):
+                        with self.assertRaises(FetchError) as raised:
+                            client.fetch_date(dt.date(2026, 8, 26))
+                message = str(raised.exception)
+                self.assertIn("HTTP 403", message)
+                for fragment in expected:
+                    self.assertIn(fragment, message)
+                for fragment in absent:
+                    self.assertNotIn(fragment, message)
+
     def test_reconnects_once_when_a_pooled_connection_was_closed(self):
         class FakeResponse:
             status = 200
@@ -5179,9 +5305,13 @@ class DocumentedCommandTests(unittest.TestCase):
         readme = (self.REPO / "README.md").read_text(encoding="utf-8")
         block = development.split("`/setcommands`")[1].split("```")[1]
 
-        # Tied to the constants so a rename cannot quietly publish either
+        # Tied to the constants so a rename cannot quietly publish an
         # operator-only command to every subscriber.
-        for command in (ADMIN_STATS_COMMAND, ADMIN_STATS_SUMMARY_COMMAND):
+        for command in (
+            ADMIN_STATS_COMMAND,
+            ADMIN_STATS_SUMMARY_COMMAND,
+            ADMIN_CGV_RESUME_COMMAND,
+        ):
             self.assertNotIn(command.lstrip("/"), block)
             self.assertNotIn(f"| `{command}` |", readme)
             self.assertNotIn(command, self._botfather_commands())

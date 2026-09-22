@@ -31,6 +31,10 @@ import urllib.parse
 import urllib.request
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from cgv_header_probe import run_header_probe_once
+from cgv_wire_trace import WireHeaderTrace
+from cgv_public_matrix import run_matrix_once
+
 
 APP_NAME = "CGV Telegram Watcher"
 DEFAULT_API_URL = "https://cgv.co.kr/api/v1/booking/searchSchByMov"
@@ -46,6 +50,7 @@ DEFAULT_TELEGRAM_BROADCAST_WORKERS = 16
 DEFAULT_TELEGRAM_BROADCAST_RATE_PER_SECOND = 25
 # Ceiling for the command-poll backoff while Telegram is unreachable.
 TELEGRAM_POLL_BACKOFF_MAX_SECONDS = 60
+CGV_RECOVERY_PAUSE_SECONDS = 3600
 # Printed once per cycle so a long log can be read cycle by cycle.
 CYCLE_SEPARATOR = "─" * 60
 # Telegram descriptions that mean the chat is permanently unreachable.
@@ -188,13 +193,26 @@ ADMIN_NOTICE_COMMAND = "/notice"
 ADMIN_NOTICE_SEND_COMMAND = "/notice_send"
 # Answering one chat, as opposed to the whole list.
 ADMIN_REPLY_COMMAND = "/reply"
+# Lifts the durable CGV halt without a redeploy.  The halt exists to make an
+# operator look before the bot sends another request; this is that look.
+ADMIN_CGV_RESUME_COMMAND = "/cgv_resume"
 ADMIN_COMMANDS = {
     ADMIN_STATS_COMMAND,
     ADMIN_STATS_SUMMARY_COMMAND,
     ADMIN_NOTICE_COMMAND,
     ADMIN_NOTICE_SEND_COMMAND,
     ADMIN_REPLY_COMMAND,
+    ADMIN_CGV_RESUME_COMMAND,
 }
+# Recovery record statuses that let normal scanning run.  "recovered" is the
+# automatic probe's verdict and re-halts on the next 403; "resumed" is the
+# operator's explicit choice and goes back to plain interval retries.
+CGV_RECOVERY_STATUS_RECOVERED = "recovered"
+CGV_RECOVERY_STATUS_RESUMED = "resumed"
+CGV_RECOVERY_SCANNING_STATUSES = frozenset({
+    CGV_RECOVERY_STATUS_RECOVERED,
+    CGV_RECOVERY_STATUS_RESUMED,
+})
 # A draft goes stale rather than waiting around to be sent by accident.
 NOTICE_DRAFT_TTL_MINUTES = 10
 # Plain-text messages are relayed to the operator.  The bot is public, so one
@@ -459,6 +477,7 @@ class Config:
     cgv_request_spacing_seconds: int
     rate_limit_backoff_initial_seconds: int
     rate_limit_backoff_max_seconds: int
+    forbidden_backoff_seconds: int
     request_timeout_seconds: int
     imax_keywords: tuple[str, ...]
     imax_code_values: tuple[str, ...]
@@ -478,6 +497,17 @@ class Config:
     error_alert_cooldown_seconds: int
     state_file: Path
     log_file: Path
+    cgv_recovery_request_id: str = ""
+    cgv_recovery_pause_seconds: int = CGV_RECOVERY_PAUSE_SECONDS
+    cgv_header_probe_request_id: str = ""
+    cgv_header_probe_date: dt.date | None = None
+    cgv_header_probe_seat_url: str = ""
+    new_subscriptions_enabled: bool = True
+    open_only_mode: bool = False
+    cgv_wire_trace_request_id: str = ""
+    cgv_public_matrix_request_id: str = ""
+    cgv_public_matrix_base_date: dt.date | None = None
+    cgv_public_matrix_compare_date: dt.date | None = None
 
     @classmethod
     def from_env_file(
@@ -570,8 +600,50 @@ class Config:
         )
         log_file = resolved_path(value("LOG_FILE"), log_dir / "watcher.log")
 
+        open_only_mode = _parse_bool(
+            value("OPEN_ONLY_MODE", "false"), name="OPEN_ONLY_MODE"
+        )
+        header_probe_id = value("CGV_HEADER_PROBE_REQUEST_ID")
+        if open_only_mode and header_probe_id and value("CGV_HEADER_PROBE_SEAT_URL"):
+            raise ConfigurationError("신규 오픈 전용 모드에서는 좌석 API 진단을 실행할 수 없습니다.")
+        header_probe_date = None
+        if header_probe_id:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", header_probe_id):
+                raise ConfigurationError("CGV_HEADER_PROBE_REQUEST_ID 형식이 올바르지 않습니다.")
+            header_probe_date = _parse_date(
+                value("CGV_HEADER_PROBE_DATE"), name="CGV_HEADER_PROBE_DATE"
+            )
+
+        wire_trace_id = value("CGV_WIRE_TRACE_REQUEST_ID")
+        if wire_trace_id and not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", wire_trace_id):
+            raise ConfigurationError("CGV_WIRE_TRACE_REQUEST_ID 형식이 올바르지 않습니다.")
+
+        matrix_id = value("CGV_PUBLIC_MATRIX_REQUEST_ID")
+        matrix_base_date = matrix_compare_date = None
+        if matrix_id:
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,95}", matrix_id):
+                raise ConfigurationError("CGV_PUBLIC_MATRIX_REQUEST_ID 형식이 올바르지 않습니다.")
+            matrix_base_date = _parse_date(value("CGV_PUBLIC_MATRIX_BASE_DATE"), name="CGV_PUBLIC_MATRIX_BASE_DATE")
+            matrix_compare_date = _parse_date(value("CGV_PUBLIC_MATRIX_COMPARE_DATE"), name="CGV_PUBLIC_MATRIX_COMPARE_DATE")
+            if matrix_base_date == matrix_compare_date:
+                raise ConfigurationError("헤더 비교에는 서로 다른 날짜 두 개가 필요합니다.")
+            if header_probe_id or wire_trace_id:
+                raise ConfigurationError("헤더 비교는 다른 진단과 동시에 실행할 수 없습니다.")
+            if (value("CGV_API_URL", DEFAULT_API_URL) != DEFAULT_API_URL
+                    or value("CGV_BOOKING_URL", DEFAULT_BOOKING_URL) != DEFAULT_BOOKING_URL
+                    or value("CGV_COMPANY_CODE", "A420") != "A420"
+                    or value("CGV_SITE_NO", "0013") != "0013"
+                    or value("CGV_MOVIE_NO", "30001323") != "30001323"
+                    or value("CGV_RTCTL_SCOPE_CODE", "08") != "08"):
+                raise ConfigurationError("헤더 비교는 승인된 용산 IMAX 일정 조회 조건만 지원합니다.")
+
         return cls(
             project_dir=project_dir,
+            cgv_wire_trace_request_id=wire_trace_id,
+            cgv_public_matrix_request_id=matrix_id,
+            cgv_public_matrix_base_date=matrix_base_date,
+            cgv_public_matrix_compare_date=matrix_compare_date,
+            open_only_mode=open_only_mode,
             telegram_bot_token=token,
             telegram_chat_id=chat_id,
             api_url=value("CGV_API_URL", DEFAULT_API_URL),
@@ -589,9 +661,19 @@ class Config:
             target_start=target_start,
             target_end=target_end,
             poll_interval_seconds=_parse_int(
-                value("POLL_INTERVAL_SECONDS", "60"),
+                value("POLL_INTERVAL_SECONDS", "120"),
                 name="POLL_INTERVAL_SECONDS",
                 minimum=30,
+                maximum=86400,
+            ),
+            cgv_recovery_request_id=value("CGV_RECOVERY_REQUEST_ID"),
+            cgv_header_probe_request_id=header_probe_id,
+            cgv_header_probe_date=header_probe_date,
+            cgv_header_probe_seat_url=value("CGV_HEADER_PROBE_SEAT_URL"),
+            cgv_recovery_pause_seconds=_parse_int(
+                value("CGV_RECOVERY_PAUSE_SECONDS", str(CGV_RECOVERY_PAUSE_SECONDS)),
+                name="CGV_RECOVERY_PAUSE_SECONDS",
+                minimum=0,
                 maximum=86400,
             ),
             telegram_command_poll_seconds=_parse_int(
@@ -636,6 +718,14 @@ class Config:
                 minimum=60,
                 maximum=86400,
             ),
+            # A 403 is a verdict on the source, not a rate signal, so knocking
+            # every two minutes only keeps the block warm.  Long, flat wait.
+            forbidden_backoff_seconds=_parse_int(
+                value("FORBIDDEN_BACKOFF_SECONDS", "1800"),
+                name="FORBIDDEN_BACKOFF_SECONDS",
+                minimum=60,
+                maximum=86400,
+            ),
             request_timeout_seconds=_parse_int(
                 value("REQUEST_TIMEOUT_SECONDS", "15"),
                 name="REQUEST_TIMEOUT_SECONDS",
@@ -650,6 +740,10 @@ class Config:
             subscriptions_enabled=_parse_bool(
                 value("SUBSCRIPTIONS_ENABLED", "true"),
                 name="SUBSCRIPTIONS_ENABLED",
+            ),
+            new_subscriptions_enabled=_parse_bool(
+                value("NEW_SUBSCRIPTIONS_ENABLED", "true"),
+                name="NEW_SUBSCRIPTIONS_ENABLED",
             ),
             scan_mode=_parse_scan_mode(value("SCAN_MODE", DEFAULT_SCAN_MODE)),
             booking_close_margin_minutes=_parse_int(
@@ -1215,6 +1309,10 @@ class CgvClient:
     def __init__(self, config: Config):
         self.config = config
         self.ssl_context = ssl.create_default_context()
+        self._wire_trace = WireHeaderTrace(
+            config.cgv_wire_trace_request_id, config.state_file.parent,
+            logging.getLogger("cgv_watcher"),
+        )
         self._connections: dict[
             tuple[str, str, int | None], http.client.HTTPConnection
         ] = {}
@@ -1256,13 +1354,14 @@ class CgvClient:
                 pass
 
     def _request(
-        self, url: str, *, headers: Mapping[str, str]
-    ) -> tuple[int, bytes, str, str]:
+        self, url: str, *, headers: Mapping[str, str], attempts: int = 2
+    ) -> tuple[int, bytes, str, str, dict[str, str]]:
         parsed = urllib.parse.urlsplit(url)
         target = urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
         last_error: Exception | None = None
-        for attempt in range(2):
+        for attempt in range(attempts):
             connection = self._connection_for(url)
+            capture = self._wire_trace.begin(connection, url)
             try:
                 connection.request("GET", target, headers=dict(headers))
                 response = connection.getresponse()
@@ -1270,18 +1369,33 @@ class CgvClient:
                 status = response.status
                 content_type = response.getheader("Content-Type", "")
                 location = response.getheader("Location", "")
+                # Only what tells a CGV block from an edge (Cloudflare) block;
+                # no cookies or anything that identifies a session.
+                diagnostics = {
+                    "server": response.getheader("Server", ""),
+                    "cf-ray": response.getheader("CF-RAY", ""),
+                }
+                if capture is not None:
+                    capture.response(status, content_type, diagnostics)
                 if response.getheader("Connection", "").lower() == "close":
                     self._drop_connection(url)
-                return status, body, content_type, location
+                return status, body, content_type, location, diagnostics
             except (http.client.HTTPException, TimeoutError, OSError) as exc:
+                if capture is not None:
+                    capture.error(exc)
                 last_error = exc
                 self._drop_connection(url)
-                if attempt == 0:
+                if attempt + 1 < attempts:
                     continue
+            finally:
+                if capture is not None:
+                    capture.close()
         assert last_error is not None
         raise last_error
 
-    def _get_json(self, url: str, *, referer: str) -> Any:
+    def _get_json(
+        self, url: str, *, referer: str, single_attempt: bool = False
+    ) -> Any:
         headers = {
             "Accept": "application/json",
             "Accept-Language": "ko-KR",
@@ -1294,11 +1408,15 @@ class CgvClient:
         current_url = url
         try:
             for redirect_count in range(4):
-                status, body, content_type, location = self._request(
-                    current_url, headers=headers
+                status, body, content_type, location, diagnostics = self._request(
+                    current_url, headers=headers, attempts=1 if single_attempt else 2
                 )
                 if status not in {301, 302, 303, 307, 308}:
                     break
+                if single_attempt:
+                    raise FetchError(
+                        f"CGV 단일 재확인 응답이 리디렉션입니다(HTTP {status})."
+                    )
                 if redirect_count == 3 or not location:
                     raise FetchError("CGV API 주소 전환이 너무 많습니다.")
                 current_url = urllib.parse.urljoin(current_url, location)
@@ -1316,12 +1434,23 @@ class CgvClient:
             raise FetchError("CGV 응답 크기가 안전 제한을 초과했습니다.")
         if status == 403:
             error_body = body[:30_000].decode("utf-8", errors="replace")
-            if (
-                "비정상적으로 CGV에 접속" in error_body
-                or "cloudflare" in error_body.lower()
-            ):
+            # Which side blocked us decides what can help: CGV's own page
+            # means their application rule, a Cloudflare page means the edge
+            # rejected the source network before CGV saw the request.
+            if "비정상적으로 CGV에 접속" in error_body:
+                block_kind = "CGV 자체 차단 페이지"
+            elif "cloudflare" in error_body.lower():
+                block_kind = "Cloudflare 차단 페이지"
+            else:
+                block_kind = ""
+            if block_kind:
+                detail = [block_kind]
+                if diagnostics.get("server"):
+                    detail.append(f"server={diagnostics['server'][:40]}")
+                if diagnostics.get("cf-ray"):
+                    detail.append("cf-ray 있음")
                 raise FetchError(
-                    "CGV가 자동 조회를 차단했습니다(HTTP 403). "
+                    f"CGV가 자동 조회를 차단했습니다(HTTP 403, {', '.join(detail)}). "
                     "잠시 후 다시 시도하거나 네트워크를 바꿔 보세요."
                 )
         if status != 200:
@@ -1333,7 +1462,9 @@ class CgvClient:
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise FetchError("CGV 응답을 JSON으로 해석할 수 없습니다.") from exc
 
-    def fetch_date(self, show_date: dt.date) -> Any:
+    def fetch_date(
+        self, show_date: dt.date, *, single_attempt: bool = False
+    ) -> Any:
         query = urllib.parse.urlencode(
             {
                 "coCd": self.config.company_code,
@@ -1344,9 +1475,13 @@ class CgvClient:
             }
         )
         url = f"{self.config.api_url}?{query}"
-        return self._get_json(url, referer=self.config.booking_url)
+        return self._get_json(
+            url, referer=self.config.booking_url, single_attempt=single_attempt
+        )
 
     def fetch_seat_snapshot(self, session: BookingSession) -> SeatSnapshot:
+        if self.config.open_only_mode:
+            raise FetchError("신규 오픈 전용 모드에서는 좌석 API를 호출하지 않습니다.")
         if session.remaining_seats is None:
             raise FetchError("상영 일정 응답에 잔여 좌석 수가 없습니다.")
         if not session.screen_no or not session.screen_sequence:
@@ -1519,6 +1654,7 @@ class StateStore:
             "pending_deliveries": {},
             "last_error_fingerprint": "",
             "last_error_notified_at": "",
+            "cgv_recovery": {},
         }
 
     def load(self) -> None:
@@ -1543,6 +1679,8 @@ class StateStore:
                 raise RuntimeError(f"일정 재조회 상태 파일 형식이 올바르지 않습니다: {self.path}")
             if not isinstance(loaded.get("pending_deliveries", {}), dict):
                 raise RuntimeError(f"재전송 상태 파일 형식이 올바르지 않습니다: {self.path}")
+            if not isinstance(loaded.get("cgv_recovery", {}), dict):
+                raise RuntimeError(f"CGV 재확인 상태 파일 형식이 올바르지 않습니다: {self.path}")
             self.data.update(loaded)
             self.data["version"] = STATE_VERSION
             self.data.setdefault("seat_counts", {})
@@ -1554,6 +1692,14 @@ class StateStore:
             self.data.setdefault("deferred", {})
             self.data.setdefault("seat_alerts", {})
             self.data.setdefault("pending_deliveries", {})
+
+    def cgv_recovery(self) -> dict[str, Any]:
+        with self._lock:
+            return dict(self.data.get("cgv_recovery", {}))
+
+    def set_cgv_recovery(self, record: Mapping[str, Any]) -> None:
+        with self._lock:
+            self.data["cgv_recovery"] = dict(record)
 
     def was_notified(self, key: str) -> bool:
         with self._lock:
@@ -2317,13 +2463,14 @@ def _seat_ratio(session: BookingSession, *, remaining: int | None = None) -> str
 
 
 def _alert_session_line(
-    session: BookingSession, *, seat_detail_unclassified: bool = False
+    session: BookingSession, *, seat_detail_unclassified: bool = False,
+    open_only_mode: bool = False,
 ) -> str:
     line = f"• 상영 시작시간 {session.start_time} — {_seat_ratio(session)}"
     if session.remaining_seats == 0:
         # Announced anyway, but say so plainly rather than sending someone to
         # a booking page with nothing on it.
-        line += " (매진 · 취소표 나오면 알림)"
+        line += " (매진)" if open_only_mode else " (매진 · 취소표 나오면 알림)"
     if seat_detail_unclassified:
         line += " ⚠️ A열 여부 미확인 · 전체 잔여 수 기준"
     return line
@@ -2587,6 +2734,7 @@ def message_chunks(
                 _alert_session_line(
                     session,
                     seat_detail_unclassified=(key in unclassified_keys),
+                    open_only_mode=config.open_only_mode,
                 )
             ]
             if seat_line := _available_seat_line(seat_snapshots.get(key)):
@@ -2628,12 +2776,14 @@ class CycleResult:
     unclassified_fallback_alerts: int = 0
     seat_detail_errors: int = 0
     rate_limited_requests: int = 0
+    forbidden_requests: int = 0
     schedule_skipped_dates: int = 0
     seat_detail_skipped: int = 0
     requested_dates: int = 0
     full_scan: bool = True
     suppressed_closed: int = 0
     deferred_rechecks_skipped: int = 0
+    cgv_paused: bool = False
 
 
 @dataclasses.dataclass(frozen=True)
@@ -2669,6 +2819,7 @@ class _CycleTally:
     seat_detail_errors: int = 0
     seat_detail_error_sample: str = ""
     rate_limited_requests: int = 0
+    forbidden_requests: int = 0
     schedule_skipped_dates: int = 0
     seat_detail_skipped: int = 0
     deferred_rechecks_skipped: int = 0
@@ -2747,11 +2898,224 @@ class Watcher:
         self._notice_draft: tuple[str, dt.datetime] | None = None
         self._forwarded_at: dict[str, list[dt.datetime]] = {}
         self._recent_senders: dict[str, str] = {}
+        self._recovery_payloads: dict[dt.date, Any] = {}
+        self._header_probe_checked = False
         self.state.load()
         if not self.state.subscribers_initialized:
             self.state.initialize_subscribers(config.telegram_chat_id)
             if not self.dry_run:
                 self.state.save()
+        request_id = config.cgv_recovery_request_id
+        if request_id and self.state.cgv_recovery().get("request_id") != request_id:
+            now = config.local_now()
+            self._save_cgv_recovery({
+                "request_id": request_id,
+                "status": "cooldown",
+                "started_at": now.isoformat(),
+                "pause_seconds": config.cgv_recovery_pause_seconds,
+                "probe_at": (
+                    now + dt.timedelta(seconds=config.cgv_recovery_pause_seconds)
+                ).isoformat(),
+            })
+
+    def _save_cgv_recovery(self, record: Mapping[str, Any]) -> None:
+        self.state.set_cgv_recovery(record)
+        if not self.dry_run:
+            self.state.save()
+
+    def cgv_recovery_status_text(self) -> str:
+        record = self.state.cgv_recovery()
+        status = record.get("status")
+        if status == "cooldown":
+            try:
+                probe_at = dt.datetime.fromisoformat(record["probe_at"])
+                if probe_at.tzinfo is None:
+                    raise ValueError("missing timezone")
+                label = probe_at.astimezone(ZoneInfo(self.config.timezone_name)).strftime(
+                    "%Y-%m-%d %H:%M:%S %Z"
+                )
+            except (KeyError, TypeError, ValueError):
+                return "⏸ CGV 조회 중단: 재확인 시각 오류, 운영자 확인 필요"
+            pause_seconds = record.get("pause_seconds", CGV_RECOVERY_PAUSE_SECONDS)
+            heading = "⏸ CGV 조회 중단 — 단일 재확인 대기"
+            if pause_seconds == 0:
+                heading = "🔎 CGV 즉시 단일 재확인 (운영자 승인)"
+            elif pause_seconds == CGV_RECOVERY_PAUSE_SECONDS:
+                heading = "⏸ CGV 조회 1시간 중단"
+            return (
+                f"{heading}\n"
+                f"재확인 예정: {label}\n"
+                "일정 요청 1건만 확인하며, 실패하면 자동 조회를 중단합니다."
+            )
+        if status == "probing":
+            return "🔎 CGV 일정 요청 1건 재확인 중"
+        if status == "halted":
+            return (
+                "⛔ CGV 자동 조회 중단 — 운영자 확인 필요\n"
+                f"원인: {record.get('reason', '재확인 실패')}\n"
+                "자동 재시도하지 않습니다. 현재 새 예매·좌석 알림을 감지할 수 없습니다."
+            )
+        if status == CGV_RECOVERY_STATUS_RECOVERED:
+            return f"✅ CGV 재확인 성공 — {self.config.poll_interval_seconds}초 조회로 복귀"
+        return ""
+
+    def _handle_cgv_resume_command(self) -> str:
+        """Clear the durable halt so the next cycle scans again.
+
+        Unlike a successful automatic probe, a manual resume does not re-halt
+        on the next 403: the operator has seen the block and chosen the plain
+        poll-interval retry instead.  The record keeps its request id so a
+        restart with the same ``CGV_RECOVERY_REQUEST_ID`` does not start a
+        fresh cooldown.
+        """
+
+        if self.config.cgv_header_probe_request_id:
+            return (
+                "헤더 단일 진단 모드에서는 재개할 수 없습니다.\n"
+                "Railway Variables 에서 CGV_HEADER_PROBE_REQUEST_ID 를 지우고 "
+                "재배포한 뒤 다시 보내주세요."
+            )
+        record = self.state.cgv_recovery()
+        status = record.get("status")
+        if not record or status in CGV_RECOVERY_SCANNING_STATUSES:
+            return (
+                "CGV 자동 조회가 중단된 상태가 아닙니다. "
+                f"{self.config.poll_interval_seconds}초 간격으로 계속 조회합니다."
+            )
+        previous_reason = record.get("reason", "")
+        record.update(
+            status=CGV_RECOVERY_STATUS_RESUMED,
+            resumed_from=status,
+            resumed_at=self.config.local_now().isoformat(),
+        )
+        self._save_cgv_recovery(record)
+        self.logger.warning(
+            "운영자 명령으로 CGV 자동 조회 재개 (이전 상태: %s, 원인: %s)",
+            status,
+            previous_reason or "-",
+        )
+        detail = f"\n중단 원인: {previous_reason}" if previous_reason else ""
+        return (
+            "▶️ CGV 자동 조회를 재개합니다.\n"
+            f"다음 주기부터 {self.config.poll_interval_seconds}초 간격으로 조회합니다. "
+            "HTTP 403이 다시 나오면 자동 중단하지 않고 "
+            f"{max(1, self.config.forbidden_backoff_seconds // 60)}분 뒤 재시도합니다."
+            f"{detail}"
+        )
+
+    def _announce_cgv_recovery(self) -> None:
+        record = self.state.cgv_recovery()
+        status = record.get("status")
+        if self.dry_run or record.get("announced_status") == status:
+            return
+        text = self.cgv_recovery_status_text()
+        if not text:
+            return
+        self.logger.warning("%s", text.replace("\n", " | "))
+        self._broadcast_message(
+            text + "\nTelegram 명령과 기존 발송 대기열은 계속 처리합니다.",
+            category=ALERT_SYSTEM,
+            recipients=self._operator_recipients(),
+        )
+        record["announced_status"] = status
+        self._save_cgv_recovery(record)
+
+    def _halt_cgv_recovery(self, reason: str) -> None:
+        record = self.state.cgv_recovery()
+        record.update(
+            status="halted", reason=reason,
+            finished_at=self.config.local_now().isoformat(),
+        )
+        self._save_cgv_recovery(record)
+        self._announce_cgv_recovery()
+
+    def _cgv_recovery_blocks_scan(self) -> bool:
+        """Persist an at-most-once probe; never repeat an ambiguous attempt."""
+
+        if self.config.cgv_header_probe_request_id:
+            # A diagnostic is NOT a recovery attempt: even HTTP 200 must never
+            # resume scans. Persist the existing halt before doing any I/O.
+            if self.state.cgv_recovery().get("status") != "halted":
+                record = self.state.cgv_recovery()
+                record.update(
+                    status="halted",
+                    reason="헤더 단일 진단 모드: 결과와 관계없이 자동 조회 중단 유지",
+                    finished_at=self.config.local_now().isoformat(),
+                )
+                self._save_cgv_recovery(record)
+            if not self.dry_run and not self._header_probe_checked:
+                self._header_probe_checked = True
+                try:
+                    run_header_probe_once(self.config, self.logger, user_agent=USER_AGENT)
+                except Exception as exc:
+                    # No exception text: URLs, response bodies or credentials
+                    # must not leak into logs. Do not retry after ambiguity.
+                    self.logger.error(
+                        "CGV_HEADER_PROBE_ERROR type=%s; 자동 조회 중단 유지",
+                        type(exc).__name__,
+                    )
+            self._announce_cgv_recovery()
+            return True
+
+        record = self.state.cgv_recovery()
+        if not record or record.get("status") in CGV_RECOVERY_SCANNING_STATUSES:
+            return False
+        status = record.get("status")
+        if status == "halted":
+            self._announce_cgv_recovery()
+            return True
+        if status != "cooldown":
+            # A crash after the claim may have happened before or after sending.
+            self._halt_cgv_recovery("재확인 실행 상태가 불확실하여 추가 요청을 중단했습니다.")
+            return True
+        try:
+            probe_at = dt.datetime.fromisoformat(record["probe_at"])
+            if probe_at.tzinfo is None:
+                raise ValueError("missing timezone")
+        except (KeyError, TypeError, ValueError):
+            self._halt_cgv_recovery("재확인 예정 시각을 읽을 수 없습니다.")
+            return True
+        self._announce_cgv_recovery()
+        if self.dry_run or self.config.local_now() < probe_at:
+            return True
+
+        # Claim and fsync BEFORE making any network request. Restarting must
+        # neither shorten the pause nor give us a second probe.
+        record = self.state.cgv_recovery()
+        record.update(status="probing", probe_started_at=self.config.local_now().isoformat())
+        self._save_cgv_recovery(record)
+        try:
+            plan = self._plan_scan(self.config.local_today())
+            if not plan.dates:
+                raise FetchError("재확인할 상영일이 없습니다.")
+            show_date = plan.dates[0]
+            self.logger.info("CGV 단일 재확인 시작: %s (재시도·리디렉션 없음)", show_date)
+            self._wait_for_cgv_request_slot()
+            try:
+                payload = self.cgv.fetch_date(show_date, single_attempt=True)
+            finally:
+                self._mark_cgv_request_finished()
+            if (
+                not isinstance(payload, dict)
+                or str(payload.get("statusCode")) != "0"
+                or not isinstance(payload.get("data"), (dict, list))
+            ):
+                raise FetchError("CGV 정상 일정 응답(statusCode=0, data)을 확인하지 못했습니다.")
+        except Exception as exc:
+            reason = str(exc) if isinstance(exc, FetchError) else type(exc).__name__
+            self._halt_cgv_recovery(reason)
+            return True
+
+        record.update(
+            status=CGV_RECOVERY_STATUS_RECOVERED,
+            finished_at=self.config.local_now().isoformat(),
+        )
+        self._save_cgv_recovery(record)
+        # Process a successful probe in the normal alert pipeline without
+        # refetching or marking newly opened showings as already notified.
+        self._recovery_payloads[show_date] = payload
+        self._announce_cgv_recovery()
+        return False
 
     def _delivery_worker_running(self) -> bool:
         worker = self._delivery_thread
@@ -3093,6 +3457,11 @@ class Watcher:
         not a subscription at all.
         """
 
+        if self.config.open_only_mode and category in {
+            ALERT_SEATS, ALERT_SEATS_SWEET, ALERT_SEATS_UNCLASSIFIED,
+        }:
+            return 0, 0, 0
+
         subscriber_ids = (
             tuple(recipients)
             if recipients is not None
@@ -3217,6 +3586,11 @@ class Watcher:
         ):
             chat_id = record["chat_id"]
             category = record["category"]
+            if self.config.open_only_mode and category in {
+                ALERT_SEATS, ALERT_SEATS_SWEET, ALERT_SEATS_UNCLASSIFIED,
+            }:
+                changed = self.state.remove_pending_delivery(key) or changed
+                continue
             # ALERT_SYSTEM has no subscribers by design — it is addressed to
             # the operator — so ask the same source the original send used.
             eligible = set(
@@ -3295,6 +3669,8 @@ class Watcher:
         stats = self.state.subscriber_breakdown()
         total = stats["total"]
         lines = ["📊 구독 현황", f"전체 {total}명"]
+        if self.config.open_only_mode:
+            lines.append("운영 모드: 신규 오픈 전용 (아래는 저장된 개인 설정)")
 
         chat_labels = {
             "private": "개인",
@@ -3583,6 +3959,15 @@ class Watcher:
                 return (f"알 수 없는 알림 종류입니다.\n\n{MODE_GUIDE}", False)
 
         current = self.state.alert_mode(chat_id)
+        if self.config.open_only_mode and self.state.is_subscribed(chat_id):
+            if requested not in {ALERT_MODE_OPEN_ONLY}:
+                return (
+                    "🎟️ 현재 봇은 신규 오픈 전용으로 운영 중입니다.\n"
+                    "잔여좌석 조회·취소표 알림은 중단되어 있습니다.\n"
+                    f"저장된 개인 설정: {ALERT_MODE_LABELS[current]}\n"
+                    "신규 오픈 알림 받기: /mode_open",
+                    False,
+                )
         if requested is None:
             if not self.state.is_subscribed(chat_id):
                 return (
@@ -3606,6 +3991,8 @@ class Watcher:
         # Every label ends in a consonant, so "으로" is always the right particle.
         if not changed:
             return (f"🔔 이미 '{label}'으로 설정되어 있습니다.", False)
+        if self.config.open_only_mode:
+            return (f"✅ 알림 종류를 '{label}'으로 변경했습니다.\n상영일 선택: /day", True)
         return (
             f"✅ 알림 종류를 '{label}'으로 변경했습니다.\n\n{MODE_GUIDE}",
             True,
@@ -3781,8 +4168,29 @@ class Watcher:
             )
             chat_type = str(chat.get("type") or "")
             reply = ""
+            signup_notice = "⏸ 현재 신규 구독을 잠시 중단했습니다."
+            subscription_prompt = (
+                "알림을 받으려면 /start를 보내주세요."
+                if self.config.new_subscriptions_enabled
+                else signup_notice
+            )
 
-            if command in {"/start", "/subscribe"}:
+            if (
+                not self.config.new_subscriptions_enabled
+                and not self.state.is_subscribed(chat_id)
+                and command in (
+                    {"/start", "/subscribe"}
+                    | MODE_COMMANDS
+                    | SHOW_DAY_COMMANDS
+                    | SEAT_SELECTION_COMMANDS
+                    | MIN_SEATS_COMMANDS
+                )
+            ):
+                # Keep polling and acknowledging commands, without adding a
+                # subscriber or changing their settings. This also covers
+                # groups, aliases and former subscribers trying to rejoin.
+                reply = signup_notice + "\n신규 구독이 재개된 뒤 /start를 보내주세요."
+            elif command in {"/start", "/subscribe"}:
                 added = self.state.add_subscriber(
                     chat_id, label=label, chat_type=chat_type
                 )
@@ -3815,10 +4223,13 @@ class Watcher:
                 state_changed = state_changed or removed
                 subscribers_changed = subscribers_changed or removed
                 reply = (
-                    "🔕 알림 구독을 해지했습니다. 다시 받으려면 /start를 보내주세요."
+                    "🔕 알림 구독을 해지했습니다."
                     if removed
-                    else "현재 알림을 구독하고 있지 않습니다. 구독하려면 /start를 보내주세요."
+                    else "현재 알림을 구독하고 있지 않습니다."
                 )
+                reply += f"\n{subscription_prompt}"
+                if not self.config.new_subscriptions_enabled:
+                    reply += "\n신규 구독이 재개될 때까지 재구독할 수 없습니다."
             elif command == "/status":
                 if self.state.is_subscribed(chat_id):
                     mode = self.state.alert_mode(chat_id)
@@ -3845,15 +4256,23 @@ class Watcher:
                         "\n예매 가능 최소 좌석 변경: /count"
                     )
                 else:
-                    reply = (
-                        "🔕 현재 구독 중이 아닙니다. "
-                        "알림을 받으려면 /start를 보내주세요."
-                    )
+                    reply = f"🔕 현재 구독 중이 아닙니다.\n{subscription_prompt}"
+                recovery_status = self.cgv_recovery_status_text()
+                if recovery_status:
+                    reply += f"\n\n{recovery_status}"
             elif command in MODE_COMMANDS:
                 reply, mode_changed = self._handle_mode_command(
                     chat_id, command, argument
                 )
                 state_changed = state_changed or mode_changed
+            elif self.config.open_only_mode and command in (
+                SEAT_SELECTION_COMMANDS | MIN_SEATS_COMMANDS
+            ):
+                reply = (
+                    "🎟️ 현재 봇은 신규 오픈 전용으로 운영 중입니다.\n"
+                    "잔여좌석 조회·취소표 알림은 중단되어 좌석·최소 좌석 수 설정은 적용되지 않습니다.\n"
+                    "기존 설정은 그대로 보관합니다. 현재 설정: /status"
+                )
             elif command in SHOW_DAY_COMMANDS:
                 reply, show_day_changed = self._handle_show_day_command(
                     chat_id, command, argument
@@ -3882,6 +4301,8 @@ class Watcher:
                     )
                 elif command == ADMIN_REPLY_COMMAND:
                     reply = self._handle_reply_command(body)
+                elif command == ADMIN_CGV_RESUME_COMMAND:
+                    reply = self._handle_cgv_resume_command()
                 else:
                     reply, _changed = self._handle_notice_command(command, body)
             elif command == "/help":
@@ -3977,6 +4398,20 @@ class Watcher:
             else:
                 reply = "사용 가능한 명령어를 보려면 /help를 보내주세요."
 
+            if self.config.open_only_mode:
+                reply = self._open_only_command_reply(command, chat_id, reply)
+
+            if (
+                not self.config.new_subscriptions_enabled
+                and command in {"/help", "/desc", "/description"}
+            ):
+                reply = (
+                    f"{signup_notice}\n"
+                    "기존 구독자의 설정 변경·구독 해지는 계속 이용할 수 있습니다.\n"
+                    "해지 후에는 신규 구독이 재개될 때까지 재구독할 수 없습니다.\n\n"
+                    + reply
+                )
+
             try:
                 self.telegram.send_message(reply, chat_id=chat_id)
             except TelegramError as exc:
@@ -3992,6 +4427,44 @@ class Watcher:
                 len(self.state.subscriber_ids()),
             )
         return True
+
+    def _open_only_command_reply(self, command: str, chat_id: str, reply: str) -> str:
+        """Describe the effective service without overwriting saved preferences."""
+        note = (
+            "🎟️ 신규 오픈 전용 운영\n"
+            "잔여좌석 조회·취소표 알림은 중단되어 있습니다.\n"
+            "좌석·최소 좌석 수 설정은 적용되지 않으며 상영일 필터는 유지됩니다."
+        )
+        if command in {"/start", "/subscribe", "/status"}:
+            if not self.state.is_subscribed(chat_id):
+                return reply
+            current = self.state.alert_mode(chat_id)
+            effective = (
+                "신규 예매 오픈"
+                if ALERT_OPEN in ALERT_MODES[current]
+                else "없음 (기존 '잔여좌석만' 설정) — 받으려면 /mode_open"
+            )
+            return (
+                "✅ 현재 CGV 용산 IMAX 알림을 구독 중입니다.\n\n"
+                f"{note}\n\n현재 수신 알림: {effective}\n"
+                f"알림 상영일: {SHOW_DAY_LABELS[self.state.show_day_selection(chat_id)]}\n"
+                "설정 확인 /status · 상영일 선택 /day · 설명 /desc · 해지 /stop"
+                + (f"\n\n{status}" if (status := self.cgv_recovery_status_text()) else "")
+            )
+        if command in {"/help", "/desc", "/description"}:
+            return (
+                f"🎬 CGV {self.config.site_name} IMAX 알림 봇\n\n{note}\n\n"
+                f"영화: {self.config.movie_label}\n"
+                "상영 일정에 새 날짜·시작시간이 나타나면 중복 없이 알려드립니다.\n"
+                "매진·좌석 수 미확인 회차도 신규이면 알립니다.\n"
+                "좌석 수는 일정 응답에 포함된 값만 표시하며 좌석 번호는 조회하지 않습니다.\n"
+                "기존 '잔여좌석만' 구독자는 /mode_open으로 바꾸면 신규 알림을 받습니다.\n\n"
+                "/start - 알림 구독\n/stop - 알림 해지\n/status - 현재 구독 및 설정\n"
+                "/mode - 현재 알림 설정\n/mode_open - 신규 예매 오픈 받기\n"
+                "/day - 알림 상영일 선택\n/day_all - 모든 요일\n/day_weekend - 토·일 상영분\n"
+                "/desc - 봇 설명과 사용 방법\n/coffee - 개발자에게 커피 후원\n/help - 명령어 보기"
+            )
+        return reply
 
     def _record_verdicts(
         self,
@@ -4057,9 +4530,14 @@ class Watcher:
                 break
 
             payload = None
-            self._wait_for_cgv_request_slot()
+            prefetched = show_date in self._recovery_payloads
+            if not prefetched:
+                self._wait_for_cgv_request_slot()
             try:
-                payload = self.cgv.fetch_date(show_date)
+                payload = (
+                    self._recovery_payloads.pop(show_date)
+                    if prefetched else self.cgv.fetch_date(show_date)
+                )
             except FetchError as exc:
                 message = str(exc)
                 errors[show_date] = message
@@ -4076,6 +4554,15 @@ class Watcher:
                         "CGV HTTP 429 감지: 남은 일정 조회 %d일을 즉시 생략합니다.",
                         len(dates) - index - 1,
                     )
+                elif "HTTP 403" in message:
+                    # Stop this cycle after a forbidden response, then let the
+                    # main loop retry after the configured polling interval.
+                    tally.rate_limited = True
+                    tally.forbidden_requests += 1
+                    self.logger.warning(
+                        "CGV HTTP 403 차단 감지: 남은 일정 조회 %d일을 즉시 생략합니다.",
+                        len(dates) - index - 1,
+                    )
             except Exception as exc:  # Keep a single malformed date from stopping the watcher.
                 errors[show_date] = f"예상하지 못한 조회 오류: {type(exc).__name__}"
                 if not self.dry_run:
@@ -4083,7 +4570,8 @@ class Watcher:
                         self.state.note_schedule_failure(show_date) or tally.dirty
                     )
             finally:
-                self._mark_cgv_request_finished()
+                if not prefetched:
+                    self._mark_cgv_request_finished()
 
             if payload is None:
                 self._flush_state(tally)
@@ -4172,6 +4660,10 @@ class Watcher:
         self, sessions: Sequence[BookingSession], tally: "_CycleTally"
     ) -> None:
         """Read seat detail for one date's sessions and send what qualifies."""
+
+        if self.config.open_only_mode:
+            self._alert_new_sessions_only(sessions, tally)
+            return
 
         session_keys = {
             session: session.notification_key(
@@ -4269,9 +4761,14 @@ class Watcher:
                     snapshots[key] = SeatSnapshot(
                         total=session.remaining_seats or 0
                     )
-                    if "HTTP 429" in message:
+                    if "HTTP 429" in message or "HTTP 403" in message:
                         tally.rate_limited = True
-                        tally.rate_limited_requests += 1
+                        if "HTTP 429" in message:
+                            tally.rate_limited_requests += 1
+                            status = "429 요청 제한"
+                        else:
+                            tally.forbidden_requests += 1
+                            status = "403 차단"
                         remaining_sessions = seat_candidates[index + 1 :]
                         tally.seat_detail_skipped += len(remaining_sessions)
                         for skipped_session in remaining_sessions:
@@ -4279,7 +4776,8 @@ class Watcher:
                                 total=skipped_session.remaining_seats or 0
                             )
                         self.logger.warning(
-                            "CGV HTTP 429 감지: 남은 좌석 상세 조회 %d개를 즉시 생략합니다.",
+                            "CGV HTTP %s 감지: 남은 좌석 상세 조회 %d개를 즉시 생략합니다.",
+                            status,
                             len(remaining_sessions),
                         )
                         break
@@ -4551,7 +5049,40 @@ class Watcher:
 
         self._record_verdicts(tally, sessions, verdicts, session_keys, snapshots)
 
+    def _alert_new_sessions_only(
+        self, sessions: Sequence[BookingSession], tally: "_CycleTally"
+    ) -> None:
+        """Use only schedule data; never load, compare or refresh seat maps."""
+        new_sessions = [
+            session for session in sessions
+            if not self.state.was_notified(session.notification_key(
+                site_no=self.config.site_no, movie_no=self.config.movie_no,
+            ))
+        ]
+        if self.dry_run:
+            tally.new_sessions += len(new_sessions)
+            self.logger.info("드라이런: 신규 오픈 전용, 새 회차 %d개", len(new_sessions))
+            return
+        for text, chunk_sessions in message_chunks(new_sessions, self.config):
+            delivered, failed, total = self._broadcast_message(
+                text, category=ALERT_OPEN, show_date=chunk_sessions[0].date,
+            )
+            for session in chunk_sessions:
+                self.state.mark_notified(session.notification_key(
+                    site_no=self.config.site_no, movie_no=self.config.movie_no,
+                ), session)
+            tally.new_sessions += len(chunk_sessions)
+            tally.dirty = True
+            # The outbox is saved before these de-duplication records.
+            self._flush_state(tally)
+            self.logger.info(
+                "신규 오픈 전용: 새 회차 %d개, 대상 %d명, 접수/성공 %d명, 실패 %d명 (좌석 API 호출 없음)",
+                len(chunk_sessions), total, delivered, failed,
+            )
+
     def run_cycle(self) -> CycleResult:
+        if self._cgv_recovery_blocks_scan():
+            return CycleResult(0, 0, 0, 0, cgv_paused=True)
         # Snapshot before sending anything this cycle. A fresh failure should
         # wait until the next cycle instead of being retried immediately.
         pending_retries = (
@@ -4636,6 +5167,15 @@ class Watcher:
                 tally.seat_detail_error_sample,
             )
 
+        # Only the automatic probe's success is provisional.  After an
+        # operator resume a 403 falls through to the poll-interval retry.
+        cgv_paused = (
+            tally.forbidden_requests > 0
+            and self.state.cgv_recovery().get("status") == CGV_RECOVERY_STATUS_RECOVERED
+        )
+        if cgv_paused:
+            self._halt_cgv_recovery("재확인 성공 후 정상 조회에서 HTTP 403이 다시 발생했습니다.")
+
         if errors:
             unique_errors = sorted(set(errors.values()))
             fingerprint_source = "\n".join(unique_errors)
@@ -4652,6 +5192,7 @@ class Watcher:
             )
             if (
                 not self.dry_run
+                and not cgv_paused
                 and self.state.should_notify_error(
                     fingerprint, self.config.error_alert_cooldown_seconds
                 )
@@ -4697,7 +5238,7 @@ class Watcher:
             "예매 가능 좌석 %d개, A열만 남아 제외 %d개, "
             "0석 제외 %d개, 예매 마감 제외 %d개, 좌석판별 대기 %d개, "
             "미판별 7석 이상 알림 %d개, "
-            "HTTP 429 %d개, 일정 생략 %d일, 좌석상세 생략 %d개, "
+            "HTTP 429 %d개, HTTP 403 %d개, 일정 생략 %d일, 좌석상세 생략 %d개, "
             "보류 재조회 생략 %d개",
             tally.successful_dates,
             len(errors),
@@ -4710,6 +5251,7 @@ class Watcher:
             len(tally.deferred_keys),
             tally.unclassified_fallback_alerts,
             tally.rate_limited_requests,
+            tally.forbidden_requests,
             tally.schedule_skipped_dates,
             tally.seat_detail_skipped,
             tally.deferred_rechecks_skipped,
@@ -4726,12 +5268,14 @@ class Watcher:
             unclassified_fallback_alerts=tally.unclassified_fallback_alerts,
             seat_detail_errors=tally.seat_detail_errors,
             rate_limited_requests=tally.rate_limited_requests,
+            forbidden_requests=tally.forbidden_requests,
             schedule_skipped_dates=tally.schedule_skipped_dates,
             seat_detail_skipped=tally.seat_detail_skipped,
             requested_dates=len(dates),
             full_scan=plan.full_scan,
             suppressed_closed=tally.suppressed_closed,
             deferred_rechecks_skipped=tally.deferred_rechecks_skipped,
+            cgv_paused=cgv_paused,
         )
 
 
@@ -4944,10 +5488,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         config.poll_interval_seconds,
     )
     logger.info("CGV 로그인 토큰과 로그인 쿠키는 사용하지 않습니다.")
+    if config.open_only_mode:
+        logger.info("신규 오픈 전용 운영: 일정 API만 조회, 좌석 API·취소표 알림 중단")
     if config.subscriptions_enabled:
         logger.info(
             "Telegram 명령은 CGV 조회와 별도로 %d초 간격으로 확인합니다.",
             config.telegram_command_poll_seconds,
+        )
+        logger.info(
+            "Telegram 신규 구독: %s (기존 구독자 설정·해지 명령 유지)",
+            "허용" if config.new_subscriptions_enabled else "중단",
         )
 
     if args.once:
@@ -4978,6 +5528,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         command_thread.start()
 
     consecutive_rate_limit_cycles = 0
+    consecutive_forbidden_cycles = 0
+    matrix_checked = False
     while not stop_requested:
         if (
             not config.dynamic_date_window
@@ -4986,9 +5538,45 @@ def main(argv: Sequence[str] | None = None) -> int:
             logger.info("감시 대상 마지막 날짜가 지나 정상 종료합니다.")
             break
         started = time.monotonic()
+        matrix_report = None
+        if config.cgv_public_matrix_request_id and not matrix_checked and not args.dry_run:
+            matrix_checked = True
+            matrix_report = run_matrix_once(
+                config.cgv_public_matrix_request_id, config.state_file.parent,
+                config.cgv_public_matrix_base_date, config.cgv_public_matrix_compare_date,
+                logger, should_stop=lambda: stop_requested,
+            )
+        if matrix_report is not None:
+            # Comparisons never feed detections/notifications or recovery state.
+            # Telegram workers keep running; normal CGV polling cannot overlap.
+            # Use at least the existing 403 cooldown before normal scanning.
+            cooldown = max(1800, config.forbidden_backoff_seconds,
+                           config.rate_limit_backoff_initial_seconds,
+                           *(item.get("retry_after_seconds", 0) for item in matrix_report["cases"]))
+            deadline = time.monotonic() + cooldown
+            logger.info("CGV 헤더 비교 종료: 정상 조회 전 %d초 대기 (기존 복구 상태 유지)", cooldown)
+            while not stop_requested and time.monotonic() < deadline:
+                time.sleep(min(0.5, deadline - time.monotonic()))
+            continue
         result = watcher.run_cycle()
-        if result.rate_limited_requests:
+        if result.cgv_paused:
+            # The durable recovery gate controls whether any CGV request is
+            # allowed. Telegram command/sender threads keep running meanwhile.
+            next_interval = 1
+        elif result.forbidden_requests:
+            consecutive_forbidden_cycles += 1
+            consecutive_rate_limit_cycles = 0
+            next_interval = config.forbidden_backoff_seconds
+            logger.warning(
+                "CGV HTTP 403 차단 감지: 다음 조회는 %d분 뒤에 시도합니다. "
+                "(이번 주기 %d개, 연속 %d회)",
+                max(1, next_interval // 60),
+                result.forbidden_requests,
+                consecutive_forbidden_cycles,
+            )
+        elif result.rate_limited_requests:
             consecutive_rate_limit_cycles += 1
+            consecutive_forbidden_cycles = 0
             next_interval = rate_limit_backoff_seconds(
                 config, consecutive_rate_limit_cycles
             )
@@ -5000,15 +5588,26 @@ def main(argv: Sequence[str] | None = None) -> int:
                 consecutive_rate_limit_cycles,
             )
         else:
+            if consecutive_forbidden_cycles:
+                logger.info(
+                    "CGV HTTP 403 차단이 해제되어 %d초 조회 주기로 복귀합니다.",
+                    config.poll_interval_seconds,
+                )
             if consecutive_rate_limit_cycles:
                 logger.info(
                     "CGV HTTP 429 요청 제한이 해제되어 %d초 조회 주기로 복귀합니다.",
                     config.poll_interval_seconds,
                 )
+            consecutive_forbidden_cycles = 0
             consecutive_rate_limit_cycles = 0
             next_interval = config.poll_interval_seconds
         elapsed = time.monotonic() - started
-        sleep_seconds = max(0.5, next_interval - elapsed)
+        if result.cgv_paused or result.forbidden_requests or result.rate_limited_requests:
+            # The log promises a cooldown after the block response, not merely
+            # a start-to-start interval that includes time already spent.
+            sleep_seconds = float(next_interval)
+        else:
+            sleep_seconds = max(0.5, next_interval - elapsed)
         deadline = time.monotonic() + sleep_seconds
         while not stop_requested and time.monotonic() < deadline:
             time.sleep(min(0.5, deadline - time.monotonic()))
