@@ -68,6 +68,8 @@ PENDING_DELIVERY_TTL_HOURS = 24
 # queue again.  That lets a newly discovered opening jump ahead of an older
 # seat-change backlog even when hundreds of people are subscribed.
 DELIVERY_RETRY_BACKOFF_MAX_SECONDS = 300
+TELEGRAM_FLOOD_WAIT_FALLBACK_SECONDS = 60
+TELEGRAM_FLOOD_WAIT_MARGIN_SECONDS = 1
 
 # Scanning strategy.  "full" requests every date in the window each cycle.
 # "cursor" requests only the already-open range plus a short probe past the
@@ -94,12 +96,15 @@ ALERT_SYSTEM = "system"
 # An announcement the operator typed.  Everyone subscribed gets it, whatever
 # they set /mode to — it is not one of the alerts those settings filter.
 ALERT_NOTICE = "notice"
+# Direct command replies are addressed even to unsubscribed chats.
+ALERT_REPLY = "reply"
 
 # Smaller numbers leave the durable Telegram outbox first.  Booking openings
 # are the reason this bot exists, so they always pre-empt seat changes and
 # operator announcements at the next short sender batch boundary.
 DELIVERY_CATEGORY_PRIORITIES = {
     ALERT_OPEN: 0,
+    ALERT_REPLY: 5,
     ALERT_SEATS: 10,
     ALERT_SEATS_SWEET: 10,
     ALERT_SEATS_UNCLASSIFIED: 10,
@@ -107,6 +112,9 @@ DELIVERY_CATEGORY_PRIORITIES = {
     ALERT_SYSTEM: 20,
 }
 DEFAULT_DELIVERY_PRIORITY = 30
+ROTATING_ALERT_CATEGORIES = frozenset({
+    ALERT_OPEN, ALERT_SEATS, ALERT_SEATS_SWEET, ALERT_SEATS_UNCLASSIFIED, ALERT_NOTICE,
+})
 
 # Per-subscriber alert preference.  Subscribers stored before this feature have
 # no saved mode and fall back to DEFAULT_ALERT_MODE, preserving old behaviour.
@@ -359,6 +367,14 @@ SEAT_SELECTION_GUIDE = (
     "  F16~29 · G16~29 · H13~32 · I13~32 · J11~34 · K11~34 · L11~34\n\n"
     "신규 예매 오픈 알림은 이 설정과 관계없이 항상 전송됩니다."
 )
+SWEET_ONLY_GUIDE = (
+    "현재 잔여좌석 알림은 모든 구독자에게 명당 좌석만 전송합니다.\n"
+    "F16~29 · G16~29 · H13~32 · I13~32 · J11~34 · K11~34 · L11~34\n"
+    "명당 밖 좌석과 위치를 확인하지 못한 좌석은 알리지 않습니다.\n"
+    "/seat · /seat_sweet — 명당 구역 확인\n"
+    "운영 중에는 /seat_all로 전체 좌석으로 전환할 수 없습니다.\n"
+    "신규 오픈에는 좌석 제한을 적용하지 않습니다. 기존 알림 종류·요일 설정은 유지됩니다."
+)
 
 # How many seats must be on sale before the alert is worth sending.  Someone
 # booking a pair has no use for a showing with one seat left.
@@ -415,10 +431,16 @@ class TelegramError(RuntimeError):
         *,
         status_code: int | None = None,
         description: str = "",
+        retry_after_seconds: int | None = None,
     ):
         super().__init__(message)
         self.status_code = status_code
         self.description = description
+        self.retry_after_seconds = retry_after_seconds
+
+    @property
+    def rate_limited(self) -> bool:
+        return self.status_code == 429
 
     @property
     def recipient_gone(self) -> bool:
@@ -581,6 +603,7 @@ class Config:
     cgv_header_probe_seat_url: str = ""
     new_subscriptions_enabled: bool = True
     open_only_mode: bool = False
+    seat_alert_sweet_only: bool = False
     cgv_wire_trace_request_id: str = ""
     cgv_public_matrix_request_id: str = ""
     cgv_public_matrix_base_date: dt.date | None = None
@@ -821,6 +844,10 @@ class Config:
             new_subscriptions_enabled=_parse_bool(
                 value("NEW_SUBSCRIPTIONS_ENABLED", "true"),
                 name="NEW_SUBSCRIPTIONS_ENABLED",
+            ),
+            seat_alert_sweet_only=_parse_bool(
+                value("SEAT_ALERT_SWEET_ONLY", "false"),
+                name="SEAT_ALERT_SWEET_ONLY",
             ),
             scan_mode=_parse_scan_mode(value("SCAN_MODE", DEFAULT_SCAN_MODE)),
             booking_close_margin_minutes=_parse_int(
@@ -1584,14 +1611,44 @@ class CgvClient:
         )
 
 
+class TelegramDeferred(TelegramError):
+    """No send attempted: preserve the outbox without counting a failure."""
+
+    def __init__(self, retry_at: dt.datetime):
+        super().__init__("Telegram 발송 대기 중 (대기열에 보관)")
+        self.retry_at = retry_at
+
+
+def _telegram_retry_after(parsed: Any) -> int | None:
+    if not isinstance(parsed, Mapping):
+        return None
+    parameters = parsed.get("parameters")
+    value = parameters.get("retry_after") if isinstance(parameters, Mapping) else None
+    if isinstance(value, int) and not isinstance(value, bool) and value >= 0:
+        return value
+    # Some proxies omit parameters but retain Telegram's English description.
+    match = re.search(r"\bretry after ([0-9]+)\b", str(parsed.get("description", "")), re.I)
+    return int(match[1]) if match else None
+
+
 class TelegramClient:
     def __init__(self, bot_token: str, chat_id: str, *, timeout: int = 15):
         self.bot_token = bot_token
         self.chat_id = chat_id
         self.timeout = timeout
         self.ssl_context = ssl.create_default_context()
+        self._chat_send_lock = threading.Lock()
+        self._chat_next_send: dict[str, float] = {}
 
     def send_message(self, text: str, *, chat_id: str | None = None) -> None:
+        target = str(chat_id or self.chat_id)
+        with self._chat_send_lock:
+            now = time.monotonic()
+            delay = self._chat_next_send.get(target, 0.0) - now
+            if delay > 0:
+                raise TelegramDeferred(dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=delay))
+            # Respect both per-chat and per-group limits, including replies.
+            self._chat_next_send[target] = now + (3.1 if target.startswith("-") else 1.1)
         endpoint = f"https://api.telegram.org/bot{self.bot_token}/sendMessage"
         payload = json.dumps(
             {
@@ -1614,6 +1671,7 @@ class TelegramClient:
                 body = response.read(1_000_000)
         except urllib.error.HTTPError as exc:
             detail = ""
+            parsed = {}
             try:
                 parsed = json.loads(exc.read(100_000).decode("utf-8"))
                 detail = str(parsed.get("description", ""))[:180]
@@ -1624,6 +1682,7 @@ class TelegramClient:
                 f"Telegram 응답 오류: HTTP {exc.code}{suffix}",
                 status_code=exc.code,
                 description=detail,
+                retry_after_seconds=_telegram_retry_after(parsed),
             ) from exc
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
             reason = str(getattr(exc, "reason", None) or exc)
@@ -1637,7 +1696,9 @@ class TelegramClient:
         if not parsed.get("ok"):
             description = str(parsed.get("description", "알 수 없는 오류"))[:180]
             raise TelegramError(
-                f"Telegram 전송 실패: {description}", description=description
+                f"Telegram 전송 실패: {description}", description=description,
+                status_code=parsed.get("error_code"),
+                retry_after_seconds=_telegram_retry_after(parsed),
             )
 
     def get_updates(self, *, offset: int) -> list[Mapping[str, Any]]:
@@ -1714,8 +1775,10 @@ def _expired_state_key(key: str, record: Any, cutoff: dt.date) -> bool:
 
 
 class StateStore:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, *, sweet_only: bool = False):
         self.path = path
+        # An operational restriction, not a destructive subscriber migration.
+        self.sweet_only = sweet_only
         self._lock = threading.RLock()
         self.data: dict[str, Any] = {
             "version": STATE_VERSION,
@@ -1733,6 +1796,9 @@ class StateStore:
             "last_error_notified_at": "",
             "cgv_recovery": {},
             "seat_api_backoff": {},
+            "telegram_send_backoff": {},
+            "broadcast_rotation": {},
+            "delivery_sequence": 0,
         }
 
     def load(self) -> None:
@@ -1761,6 +1827,17 @@ class StateStore:
                 raise RuntimeError(f"CGV 재확인 상태 파일 형식이 올바르지 않습니다: {self.path}")
             if not isinstance(loaded.get("seat_api_backoff", {}), dict):
                 raise RuntimeError(f"좌석 API 대기 상태 파일 형식이 올바르지 않습니다: {self.path}")
+            if not isinstance(loaded.get("telegram_send_backoff", {}), dict):
+                raise RuntimeError("Telegram 발송 대기 상태 형식이 올바르지 않습니다.")
+            rotation = loaded.get("broadcast_rotation", {})
+            if not isinstance(rotation, dict) or not all(
+                isinstance(key, str) and isinstance(value, str)
+                for key, value in rotation.items()
+            ):
+                raise RuntimeError("Telegram 발송 순번 상태 형식이 올바르지 않습니다.")
+            sequence = loaded.get("delivery_sequence", 0)
+            if type(sequence) is not int or sequence < 0:
+                raise RuntimeError("Telegram 대기열 순번 형식이 올바르지 않습니다.")
             self.data.update(loaded)
             self.data["version"] = STATE_VERSION
             self.data.setdefault("seat_counts", {})
@@ -1792,6 +1869,56 @@ class StateStore:
     def was_notified(self, key: str) -> bool:
         with self._lock:
             return key in self.data["notified"]
+
+    def telegram_send_retry_at(self) -> dt.datetime | None:
+        with self._lock:
+            raw = self.data.get("telegram_send_backoff", {}).get("retry_at")
+            if not raw:
+                return None
+            parsed = dt.datetime.fromisoformat(raw)
+            if parsed.tzinfo is None:
+                raise RuntimeError("Telegram 발송 대기 시각에 시간대가 없습니다.")
+            return parsed.astimezone(dt.timezone.utc)
+
+    @staticmethod
+    def _delivery_expiry(record: Mapping[str, Any]) -> dt.datetime:
+        raw = record.get("expires_at") or record.get("queued_at", "")
+        parsed = dt.datetime.fromisoformat(str(raw))
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=dt.timezone.utc)
+        if not record.get("expires_at"):
+            parsed += dt.timedelta(hours=PENDING_DELIVERY_TTL_HOURS)
+        return parsed
+
+    def pause_telegram_sends(self, retry_at: dt.datetime, now: dt.datetime) -> bool:
+        """Persist the longest wait; exclude flood-wait time from queue TTL."""
+
+        with self._lock:
+            previous = self.telegram_send_retry_at()
+            blocked_from = max(now, previous) if previous else now
+            if retry_at <= blocked_from:
+                return False
+            extension = retry_at - blocked_from
+            for record in self.data["pending_deliveries"].values():
+                if not isinstance(record, dict):
+                    continue
+                try:
+                    record["expires_at"] = (self._delivery_expiry(record) + extension).isoformat()
+                except (ValueError, TypeError):
+                    continue
+            self.data["telegram_send_backoff"] = {
+                "retry_at": retry_at.isoformat(), "observed_at": now.isoformat(),
+                "reason": "Telegram HTTP 429",
+            }
+            return True
+
+    def defer_pending_delivery(self, key: str, retry_at: dt.datetime) -> bool:
+        with self._lock:
+            record = self.data["pending_deliveries"].get(key)
+            if not isinstance(record, dict):
+                return False
+            record["next_attempt_at"] = retry_at.isoformat()
+            return True
 
     def mark_notified(self, key: str, session: BookingSession) -> None:
         with self._lock:
@@ -1963,6 +2090,8 @@ class StateStore:
     def seat_selection(self, chat_id: str) -> str:
         """Return the subscriber's preferred-seat preset."""
 
+        if self.sweet_only:
+            return SEAT_SELECTION_SWEET
         with self._lock:
             record = self.data["subscribers"].get(str(chat_id))
             if not isinstance(record, Mapping):
@@ -2054,6 +2183,8 @@ class StateStore:
 
         if selection not in SEAT_SELECTIONS:
             raise ValueError(f"알 수 없는 좌석 선택: {selection}")
+        if self.sweet_only:
+            return False
         with self._lock:
             record = self.data["subscribers"].get(str(chat_id))
             if not isinstance(record, Mapping):
@@ -2171,6 +2302,56 @@ class StateStore:
             bucket[key] = {"total": remaining, "skips": skips - 1}
             return True
 
+    def rotate_broadcast_recipients(
+        self, category: str, recipients: Sequence[str], *, advance: bool = True
+    ) -> tuple[str, ...]:
+        """Rotate a stable eligible ring, independently for each alert category.
+
+        Remember the last first recipient, rather than an array offset, so
+        subscriptions and filters can change without resetting to the first ID.
+        Direct replies and operator messages do not consume broadcast turns.
+        """
+
+        with self._lock:
+            unique = tuple(dict.fromkeys(str(chat_id) for chat_id in recipients))
+            if not unique or category not in ROTATING_ALERT_CATEGORIES:
+                return unique
+            ordered = sorted(unique)
+            previous = self.data["broadcast_rotation"].get(category)
+            start = 0
+            if previous is not None:
+                start = next((i for i, chat_id in enumerate(ordered) if chat_id > previous), 0)
+            rotated = tuple(ordered[start:] + ordered[:start])
+            if advance:
+                self.data["broadcast_rotation"][category] = rotated[0]
+            return rotated
+
+    def queue_broadcast_deliveries(
+        self, recipients: Sequence[str], text: str, category: str, *,
+        show_date: str | None = None, show_time: str | None = None,
+        seats_available: int | None = None,
+    ) -> int:
+        """Save the rotated outbox and its cursor together before sending."""
+
+        with self._lock:
+            ordered = self.rotate_broadcast_recipients(category, recipients, advance=False)
+            added = 0
+            first_added = None
+            for chat_id in ordered:
+                if self.queue_pending_delivery(
+                    chat_id, text, category, show_date=show_date,
+                    show_time=show_time, seats_available=seats_available,
+                ):
+                    added += 1
+                    if first_added is None:
+                        first_added = chat_id
+            if added:
+                if category in ROTATING_ALERT_CATEGORIES:
+                    self.data["broadcast_rotation"][category] = first_added
+                # The sender cannot see this batch until this lock is released.
+                self.save()
+            return added
+
     def queue_pending_delivery(
         self,
         chat_id: str,
@@ -2189,6 +2370,11 @@ class StateStore:
             bucket = self.data.setdefault("pending_deliveries", {})
             if key in bucket:
                 return False
+            now = dt.datetime.now(dt.timezone.utc)
+            retry_at = self.telegram_send_retry_at()
+            expires_at = max(now, retry_at) if retry_at else now
+            expires_at += dt.timedelta(hours=PENDING_DELIVERY_TTL_HOURS)
+            self.data["delivery_sequence"] += 1
             bucket[key] = {
                 "chat_id": str(chat_id),
                 "text": text,
@@ -2199,10 +2385,13 @@ class StateStore:
                 "priority": DELIVERY_CATEGORY_PRIORITIES.get(
                     category, DEFAULT_DELIVERY_PRIORITY
                 ),
-                "queued_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                "queued_at": now.isoformat(),
+                "queue_sequence": self.data["delivery_sequence"],
                 "attempts": 0,
                 "next_attempt_at": "",
             }
+            if retry_at and retry_at > now:
+                bucket[key]["expires_at"] = expires_at.isoformat()
             return True
 
     def drop_pending_for_chat(self, chat_id: str) -> int:
@@ -2252,28 +2441,23 @@ class StateStore:
         could otherwise hold a queue entry indefinitely.
         """
 
-        cutoff = now - dt.timedelta(hours=PENDING_DELIVERY_TTL_HOURS)
         removed = 0
         with self._lock:
             bucket = self.data.setdefault("pending_deliveries", {})
             for key in list(bucket):
                 record = bucket.get(key)
-                queued_at = None
+                expires_at = None
                 if isinstance(record, Mapping):
                     try:
-                        queued_at = dt.datetime.fromisoformat(
-                            str(record.get("queued_at", ""))
-                        )
-                    except ValueError:
-                        queued_at = None
-                if queued_at is None:
+                        expires_at = self._delivery_expiry(record)
+                    except (ValueError, TypeError):
+                        expires_at = None
+                if expires_at is None:
                     # Unreadable timestamp: drop it rather than keep it forever.
                     bucket.pop(key, None)
                     removed += 1
                     continue
-                if queued_at.tzinfo is None:
-                    queued_at = queued_at.replace(tzinfo=dt.timezone.utc)
-                if queued_at < cutoff:
+                if expires_at < now:
                     bucket.pop(key, None)
                     removed += 1
         return removed
@@ -2354,6 +2538,8 @@ class StateStore:
                         ),
                     )
                     copied["queued_at"] = str(raw.get("queued_at") or "")
+                    sequence = raw.get("queue_sequence", 0)
+                    copied["queue_sequence"] = sequence if type(sequence) is int and sequence >= 0 else 0
                     try:
                         copied["attempts"] = int(raw.get("attempts") or 0)
                     except (TypeError, ValueError):
@@ -2500,7 +2686,7 @@ class StateStore:
                 "show_day": DEFAULT_SHOW_DAY,
                 "seat_time_range": None,
                 "seat_date_range": None,
-                "seat_selection": DEFAULT_SEAT_SELECTION,
+                "seat_selection": SEAT_SELECTION_SWEET if self.sweet_only else DEFAULT_SEAT_SELECTION,
                 "min_seats": MIN_SEATS_DEFAULT,
             }
             return True
@@ -3081,7 +3267,8 @@ class Watcher:
             config.telegram_chat_id,
             timeout=config.request_timeout_seconds,
         )
-        self.state = StateStore(config.state_file)
+        self.state = StateStore(config.state_file, sweet_only=config.seat_alert_sweet_only)
+        self._telegram_send_gate = threading.Lock()
         self._last_cgv_request_finished_at: float | None = None
         self._telegram_broadcast_limiter = _BroadcastRateLimiter(
             config.telegram_broadcast_rate_per_second
@@ -3100,6 +3287,8 @@ class Watcher:
         self._recovery_payloads: dict[dt.date, Any] = {}
         self._header_probe_checked = False
         self.state.load()
+        # Validate a persisted wait before any sender can start (fail closed).
+        self.state.telegram_send_retry_at()
         if not self.state.subscribers_initialized:
             self.state.initialize_subscribers(config.telegram_chat_id)
             if not self.dry_run:
@@ -3116,6 +3305,63 @@ class Watcher:
                     now + dt.timedelta(seconds=config.cgv_recovery_pause_seconds)
                 ).isoformat(),
             })
+
+    def _telegram_pause_until(self) -> dt.datetime | None:
+        retry_at = self.state.telegram_send_retry_at()
+        return retry_at if retry_at and retry_at > dt.datetime.now(dt.timezone.utc) else None
+
+    def telegram_send_status_text(self) -> str:
+        retry_at = self._telegram_pause_until()
+        if not retry_at:
+            return ""
+        local = retry_at.astimezone(ZoneInfo(self.config.timezone_name))
+        return (
+            f"⏳ Telegram 발송 제한 대기: {local:%Y-%m-%d %H:%M:%S %Z} 이후 재시도\n"
+            "CGV 조회·설정 변경은 계속하며 알림과 답장은 대기열에 보관합니다."
+        )
+
+    def _send_telegram(self, text: str, *, chat_id: str) -> None:
+        # Do not hold this gate through network I/O. Requests already in flight
+        # may complete, but no new request starts after the shared pause is set.
+        with self._telegram_send_gate:
+            if retry_at := self._telegram_pause_until():
+                raise TelegramDeferred(retry_at)
+        self._telegram_broadcast_limiter.wait()
+        with self._telegram_send_gate:
+            if retry_at := self._telegram_pause_until():
+                raise TelegramDeferred(retry_at)
+        try:
+            self.telegram.send_message(text, chat_id=chat_id)
+        except TelegramError as exc:
+            if not exc.rate_limited:
+                raise
+            seconds = exc.retry_after_seconds
+            if seconds is None:
+                seconds = TELEGRAM_FLOOD_WAIT_FALLBACK_SECONDS
+            now = dt.datetime.now(dt.timezone.utc)
+            retry_at = now + dt.timedelta(seconds=seconds + TELEGRAM_FLOOD_WAIT_MARGIN_SECONDS)
+            with self._telegram_send_gate:
+                changed = self.state.pause_telegram_sends(retry_at, now)
+                retry_at = self.state.telegram_send_retry_at()
+                if changed:
+                    # Durable before other workers or a restart can send again.
+                    self.state.save()
+                    self.logger.warning(
+                        "Telegram HTTP 429: 전체 발송 대기, 재시도 %s (CGV 조회 유지)",
+                        retry_at.astimezone(ZoneInfo(self.config.timezone_name)).isoformat(),
+                    )
+                    self._delivery_wake_event.set()
+            raise TelegramDeferred(retry_at) from exc
+
+    def _send_or_queue_reply(self, text: str, *, chat_id: str) -> bool:
+        try:
+            self._send_telegram(text, chat_id=chat_id)
+        except TelegramDeferred:
+            self.state.queue_pending_delivery(chat_id, text, ALERT_REPLY)
+            self.state.save()
+            self._delivery_wake_event.set()
+            return False
+        return True
 
     def _save_cgv_recovery(self, record: Mapping[str, Any]) -> None:
         self.state.set_cgv_recovery(record)
@@ -3403,7 +3649,7 @@ class Watcher:
         self._delivery_thread.start()
         self.logger.info(
             "Telegram 영속 발송 대기열 시작: 신규 오픈 최우선, "
-            "최대 초당 %d건",
+            "최대 초당 %d건, 알림별 수신자 시작 순번 순환",
             self.config.telegram_broadcast_rate_per_second,
         )
 
@@ -3444,18 +3690,34 @@ class Watcher:
     @staticmethod
     def _delivery_sort_key(
         item: tuple[str, Mapping[str, Any]],
-    ) -> tuple[int, str, str]:
+    ) -> tuple[int, str, int, str]:
         key, record = item
         try:
             priority = int(record.get("priority", DEFAULT_DELIVERY_PRIORITY))
         except (TypeError, ValueError):
             priority = DEFAULT_DELIVERY_PRIORITY
-        return priority, str(record.get("queued_at") or ""), key
+        sequence = record.get("queue_sequence", 0)
+        if type(sequence) is not int or sequence < 0:
+            sequence = 0
+        return priority, str(record.get("queued_at") or ""), sequence, key
 
     def _delivery_loop(self) -> None:
         """Drain short priority batches while CGV scanning continues."""
 
+        waiting = False
         while not self._delivery_stop_event.is_set():
+            if retry_at := self._telegram_pause_until():
+                if not waiting:
+                    self.logger.info(self.telegram_send_status_text())
+                waiting = True
+                remaining = (retry_at - dt.datetime.now(dt.timezone.utc)).total_seconds()
+                # New queue entries never wake this flood wait early. Shutdown
+                # is interruptible; no worker sleeps for hours on network work.
+                self._delivery_stop_event.wait(min(30.0, max(0.05, remaining)))
+                continue
+            if waiting:
+                self.logger.info("Telegram 발송 대기 종료: 신규 오픈 우선으로 재시도합니다.")
+                waiting = False
             now = dt.datetime.now(dt.timezone.utc)
             pending = self.state.pending_deliveries()
             due = [
@@ -3717,7 +3979,7 @@ class Watcher:
 
         In the long-running service the first value is the number accepted by
         the persistent outbox; without the background worker (tests and
-        ``--once``) it remains the number synchronously delivered.  The total
+        ``--once``) it counts delivered messages plus safely deferred sends. The total
         counts only selected recipients, so state still advances when nobody
         wants this category (total == 0) instead of retrying forever.
 
@@ -3728,6 +3990,8 @@ class Watcher:
         if self.config.open_only_mode and category in {
             ALERT_SEATS, ALERT_SEATS_SWEET, ALERT_SEATS_UNCLASSIFIED,
         }:
+            return 0, 0, 0
+        if self.config.seat_alert_sweet_only and category in {ALERT_SEATS, ALERT_SEATS_UNCLASSIFIED}:
             return 0, 0, 0
 
         subscriber_ids = (
@@ -3741,20 +4005,10 @@ class Watcher:
             )
         )
         if subscriber_ids and self._delivery_worker_running():
-            added = 0
-            for chat_id in subscriber_ids:
-                if self.state.queue_pending_delivery(
-                    chat_id,
-                    text,
-                    category,
-                    show_date=show_date,
-                    show_time=show_time,
-                    seats_available=seats_available,
-                ):
-                    added += 1
-            # Save before the scan records an alert as handled.  A process
-            # crash can therefore cause a duplicate, but never a missed open.
-            self.state.save()
+            added = self.state.queue_broadcast_deliveries(
+                subscriber_ids, text, category, show_date=show_date,
+                show_time=show_time, seats_available=seats_available,
+            )
             self._delivery_wake_event.set()
             self.logger.info(
                 "Telegram 발송 대기열 등록: 대상 %d명, 신규 %d건, 현재 %d건, 종류 %s",
@@ -3767,18 +4021,21 @@ class Watcher:
 
         delivered = 0
         failed = 0
+        deferred = 0
         broadcast_started = time.monotonic()
 
         def send(chat_id: str) -> tuple[str, TelegramError | None]:
-            self._telegram_broadcast_limiter.wait()
             try:
-                self.telegram.send_message(text, chat_id=chat_id)
+                self._send_telegram(text, chat_id=chat_id)
             except TelegramError as exc:
                 return chat_id, exc
             return chat_id, None
 
         results: list[tuple[str, TelegramError | None]] = []
         if subscriber_ids:
+            subscriber_ids = self.state.rotate_broadcast_recipients(category, subscriber_ids)
+            if not self.dry_run:
+                self.state.save()
             with concurrent.futures.ThreadPoolExecutor(
                 max_workers=min(
                     self.config.telegram_broadcast_workers, len(subscriber_ids)
@@ -3789,7 +4046,10 @@ class Watcher:
 
         for chat_id, error in results:
             if error is not None:
-                failed += 1
+                if isinstance(error, TelegramDeferred):
+                    deferred += 1
+                else:
+                    failed += 1
                 if error.recipient_gone:
                     # Blocked or deleted chats never recover, and they cannot
                     # send /stop to remove themselves, so drop them here.
@@ -3803,9 +4063,8 @@ class Watcher:
                         show_time=show_time,
                         seats_available=seats_available,
                     )
-                    self.logger.error(
-                        "전송 실패(다음 주기 재시도): %s", error
-                    )
+                    if not isinstance(error, TelegramDeferred):
+                        self.logger.error("전송 실패(다음 주기 재시도): %s", error)
             else:
                 delivered += 1
         if len(subscriber_ids) > 1:
@@ -3825,7 +4084,7 @@ class Watcher:
                 self.logger.warning(
                     "전송 생략: 등록된 구독자가 없습니다."
                 )
-        return delivered, failed, len(subscriber_ids)
+        return delivered + deferred, failed, len(subscriber_ids)
 
     def _drop_unreachable_subscriber(
         self, chat_id: str, error: TelegramError
@@ -3848,15 +4107,19 @@ class Watcher:
     ) -> None:
         """Retry only recipients who missed an earlier broadcast."""
 
-        if self.dry_run:
+        if self.dry_run or self._telegram_pause_until():
             return
         changed = False
         eligible_records: list[tuple[str, Mapping[str, Any]]] = []
         for key, record in (
-            self.state.pending_deliveries() if pending is None else pending
+            sorted(self.state.pending_deliveries(), key=self._delivery_sort_key)
+            if pending is None else pending
         ):
             chat_id = record["chat_id"]
             category = record["category"]
+            if self.config.seat_alert_sweet_only and category in {ALERT_SEATS, ALERT_SEATS_UNCLASSIFIED}:
+                changed = self.state.remove_pending_delivery(key) or changed
+                continue
             if self.config.open_only_mode and category in {
                 ALERT_SEATS, ALERT_SEATS_SWEET, ALERT_SEATS_UNCLASSIFIED,
             }:
@@ -3864,7 +4127,7 @@ class Watcher:
                 continue
             # ALERT_SYSTEM has no subscribers by design — it is addressed to
             # the operator — so ask the same source the original send used.
-            eligible = set(
+            eligible = {chat_id} if category == ALERT_REPLY else set(
                 self._operator_recipients()
                 if category == ALERT_SYSTEM
                 else self.state.subscriber_ids_for(
@@ -3884,9 +4147,8 @@ class Watcher:
         ) -> tuple[str, str, TelegramError | None]:
             key, record = item
             chat_id = record["chat_id"]
-            self._telegram_broadcast_limiter.wait()
             try:
-                self.telegram.send_message(record["text"], chat_id=chat_id)
+                self._send_telegram(record["text"], chat_id=chat_id)
             except TelegramError as exc:
                 return key, chat_id, exc
             return key, chat_id, None
@@ -3903,6 +4165,9 @@ class Watcher:
 
         for key, chat_id, error in results:
             if error is not None:
+                if isinstance(error, TelegramDeferred):
+                    changed = self.state.defer_pending_delivery(key, error.retry_at) or changed
+                    continue
                 if error.recipient_gone:
                     self._drop_unreachable_subscriber(chat_id, error)
                     changed = True
@@ -3926,12 +4191,15 @@ class Watcher:
         if changed:
             self.state.save()
         if self._delivery_worker_running() and eligible_records:
-            failures = sum(1 for _key, _chat_id, error in results if error is not None)
+            failures = sum(1 for _key, _chat_id, error in results
+                           if error is not None and not isinstance(error, TelegramDeferred))
+            deferred = sum(isinstance(error, TelegramDeferred) for _key, _chat_id, error in results)
             self.logger.info(
-                "Telegram 대기열 발송: 처리 %d건, 성공 %d건, 실패 %d건, 남음 %d건",
+                "Telegram 대기열 발송: 처리 %d건, 성공 %d건, 실패 %d건, 대기 %d건, 남음 %d건",
                 len(results),
-                len(results) - failures,
+                len(results) - failures - deferred,
                 failures,
+                deferred,
                 self.state.pending_delivery_count(),
             )
 
@@ -4098,7 +4366,7 @@ class Watcher:
         # Silence would read as the bot being broken, and the sender has no
         # way to know a person will see this.
         try:
-            self.telegram.send_message(
+            self._send_or_queue_reply(
                 "메시지를 운영자에게 전달했습니다. 답장이 늦을 수 있어요.\n"
                 "사용법은 /help, 설정은 /status 로 확인하실 수 있습니다.",
                 chat_id=chat_id,
@@ -4125,9 +4393,11 @@ class Watcher:
             return "자기 자신에게는 보내지 않습니다."
 
         try:
-            self.telegram.send_message(
+            delivered = self._send_or_queue_reply(
                 f"{REPLY_HEADER}\n\n{message}", chat_id=target
             )
+            if not delivered:
+                return "⏳ Telegram 발송 대기 중입니다. 답장을 대기열에 보관했습니다."
         except TelegramError as exc:
             if exc.recipient_gone:
                 self._drop_unreachable_subscriber(target, exc)
@@ -4286,6 +4556,8 @@ class Watcher:
     ) -> tuple[str, bool]:
         """Return the seat-selection reply and whether its preference changed."""
 
+        if self.config.seat_alert_sweet_only:
+            return SWEET_ONLY_GUIDE, False
         requested = SEAT_SELECTION_COMMAND_TARGETS.get(command)
         if requested is None and argument:
             requested = SEAT_SELECTION_ALIASES.get(argument)
@@ -4560,14 +4832,14 @@ class Watcher:
                     "\n\n🔔 기본 설정"
                     "\n• 신규 예매 오픈 + 예매 가능 좌석 알림"
                     "\n• 모든 요일 상영분 · 잔여좌석 날짜·시간 제한 없음"
-                    "\n• 잔여 좌석은 모든 A열 제외 좌석"
+                    f"\n• 잔여 좌석은 {'명당 좌석만 (운영 정책)' if self.config.seat_alert_sweet_only else '모든 A열 제외 좌석'}"
                     "\n• 1석부터 모두 알림"
                     "\n\n필요할 때만 설정을 바꾸세요."
                     "\n• 알림 종류 선택: /mode"
                     "\n• 주말 상영분만 받기: /day_weekend"
                     "\n• 잔여좌석 날짜 선택: /date · 시간 선택: /time"
-                    "\n• 잔여 좌석 대상 선택: /seat"
-                    "\n• 명당 좌석만 받기: /seat_sweet"
+                    f"\n• 잔여 좌석 대상 {'확인' if self.config.seat_alert_sweet_only else '선택'}: /seat"
+                    f"\n• {'명당 구역 확인' if self.config.seat_alert_sweet_only else '명당 좌석만 받기'}: /seat_sweet"
                     "\n• 2석 이상 남았을 때만 받기: /count_2"
                     "\n※ 신규 예매 오픈은 좌석·날짜·시간 설정과 관계없이 알려드립니다."
                     " (기존 알림 종류·요일 설정은 유지)"
@@ -4627,6 +4899,8 @@ class Watcher:
                     reply += f"\n\n{recovery_status}"
                 if seat_status := self.seat_api_status_text():
                     reply += f"\n\n{seat_status}"
+                if send_status := self.telegram_send_status_text():
+                    reply += f"\n\n{send_status}"
             elif command in MODE_COMMANDS:
                 reply, mode_changed = self._handle_mode_command(
                     chat_id, command, argument
@@ -4699,9 +4973,9 @@ class Watcher:
                     "/date_all - 잔여좌석 날짜 제한 해제\n"
                     "/time - 잔여좌석 상영 시간 확인·변경\n"
                     "/time_all - 잔여좌석 전체 시간 받기\n"
-                    "/seat - 잔여 좌석 대상 선택\n"
-                    "/seat_all - 모든 A열 제외 좌석 받기 (기본)\n"
-                    "/seat_sweet - 명당 좌석만 받기\n"
+                    f"/seat - {'명당 구역 확인' if self.config.seat_alert_sweet_only else '잔여 좌석 대상 선택'}\n"
+                    f"/seat_all - {'명당 전용 안내 (전체 좌석 전환 불가)' if self.config.seat_alert_sweet_only else '모든 A열 제외 좌석 받기 (기본)'}\n"
+                    f"/seat_sweet - {'명당 좌석만 받기 (운영 정책)' if self.config.seat_alert_sweet_only else '명당 좌석만 받기'}\n"
                     "/count - 예매 가능 최소 좌석 선택\n"
                     "/count_1 - 1석부터 모두 받기 (기본)\n"
                     "/count_2 - 2석 이상 남았을 때만 받기\n"
@@ -4709,7 +4983,7 @@ class Watcher:
                     "/coffee - 개발자에게 커피 후원\n"
                     "/help - 전체 명령어 보기\n\n"
                     "/mode · /day · /date · /time · /seat · /count 는 선택 사항입니다.\n"
-                    "그대로 두시면 모든 알림을 받습니다.\n"
+                    f"{'잔여좌석은 명당만, 신규 오픈은 좌석 제한 없이 받습니다.' if self.config.seat_alert_sweet_only else '그대로 두시면 모든 알림을 받습니다.'}\n"
                     "시간 설정 예: /time 18:00 23:59\n"
                     "날짜 설정 예: /date 20261003 (당일 포함 이후)\n"
                     "날짜·시간 제한은 잔여좌석 알림에만 적용됩니다."
@@ -4722,7 +4996,7 @@ class Watcher:
                     "한국시간 기준 오늘부터 28일간의 상영 회차를 감시합니다.\n\n"
                     "🔔 알려드리는 내용\n"
                     "• 새 IMAX 상영 회차 예매 오픈\n"
-                    "• 예매 가능한 A열 제외 좌석 (취소표 포함)\n"
+                    f"• 예매 가능한 {'명당' if self.config.seat_alert_sweet_only else 'A열 제외'} 좌석 (취소표 포함)\n"
                     "• 상영일·상영 시간·좌석 번호·잔여 좌석·변동 좌석수·예매 링크\n\n"
                     "🚫 좌석 알림 제외\n"
                     "• A열만 남은 경우\n"
@@ -4731,7 +5005,7 @@ class Watcher:
                     "※ 신규 회차 오픈 알림은 매진이어도 전송\n\n"
                     "⚙️ 기본 설정\n"
                     "• 신규 예매 오픈 + 예매 가능 좌석 알림\n"
-                    "• 모든 A열 제외 좌석 알림\n"
+                    f"• {'명당 좌석만 알림 (운영 정책)' if self.config.seat_alert_sweet_only else '모든 A열 제외 좌석 알림'}\n"
                     "• 모든 요일·전체 날짜·전체 상영 시간\n"
                     "• 별도 설정 없이 바로 사용 가능\n\n"
                     "🔧 알림 종류 선택\n"
@@ -4760,10 +5034,10 @@ class Watcher:
                     "• /time_all — 전체 시간 받기 (기본)\n"
                     "※ 한국시간 상영 시작시각 기준, 시작·끝 시각 포함. "
                     "잔여좌석 알림에만 적용하며 신규 오픈에는 시간 제한 없음\n\n"
-                    "💺 잔여 좌석 대상 (선택 사항)\n"
-                    "기본값은 모든 A열 제외 좌석입니다.\n"
-                    "• /seat_all — 모든 A열 제외 좌석 알림 (기본)\n"
-                    "• /seat_sweet — 아래 세 구역만 알림\n"
+                    f"💺 잔여 좌석 대상 ({'명당 전용 운영' if self.config.seat_alert_sweet_only else '선택 사항'})\n"
+                    f"{'모든 구독자에게 아래 명당 구역만 알립니다. 위치 미확인 좌석은 제외합니다.' if self.config.seat_alert_sweet_only else '기본값은 모든 A열 제외 좌석입니다.'}\n"
+                    f"• /seat_all — {'명당 전용 운영 중에는 전체 좌석 전환 불가' if self.config.seat_alert_sweet_only else '모든 A열 제외 좌석 알림 (기본)'}\n"
+                    f"• /seat_sweet — 아래 세 구역{' 확인' if self.config.seat_alert_sweet_only else '만 알림'}\n"
                     "  Extremer: F16~29, G16~29\n"
                     "  Experienced: H13~32, I13~32\n"
                     "  SweetSpot: J11~34, K11~34, L11~34\n"
@@ -4777,7 +5051,7 @@ class Watcher:
                     "📌 사용 방법\n"
                     "1. /start — 알림 구독\n"
                     "2. 주말 상영분만 원하면 /day_weekend (선택 사항)\n"
-                    "3. 명당만 원하면 /seat_sweet (선택 사항)\n"
+                    f"3. {'명당 구역 확인: /seat_sweet' if self.config.seat_alert_sweet_only else '명당만 원하면 /seat_sweet (선택 사항)'}\n"
                     "4. 영화·극장·날짜가 선택된 예매 바로가기 링크 열기\n"
                     "5. CGV 화면에서 IMAX 버튼 선택 후 예매\n\n"
                     "📋 기타 명령어\n"
@@ -4812,7 +5086,7 @@ class Watcher:
                 )
 
             try:
-                self.telegram.send_message(reply, chat_id=chat_id)
+                self._send_or_queue_reply(reply, chat_id=chat_id)
             except TelegramError as exc:
                 self.logger.warning("Telegram 구독 명령 답장 실패: %s", exc)
             else:
@@ -5367,7 +5641,7 @@ class Watcher:
                     tally.dirty = True
                 continue
 
-            if current.uses_unclassified_fallback:
+            if current.uses_unclassified_fallback and not self.config.seat_alert_sweet_only:
                 tally.unclassified_fallback_alerts += 1
             # Row A could not be ruled out, so say so on the line that reports
             # the send rather than on one of its own: a line that is not a
@@ -5914,6 +6188,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         config.poll_interval_seconds,
     )
     logger.info("CGV 로그인 토큰과 로그인 쿠키는 사용하지 않습니다.")
+    if config.seat_alert_sweet_only:
+        logger.info("잔여좌석 명당 전용 운영: 모든 구독자에게 명당만 알림, 신규 오픈 좌석 제한 없음")
     if config.open_only_mode:
         logger.info("신규 오픈 전용 운영: 일정 API만 조회, 좌석 API·취소표 알림 중단")
     else:
