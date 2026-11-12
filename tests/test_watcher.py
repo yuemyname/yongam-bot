@@ -1424,11 +1424,11 @@ class BookingOpenWithoutSeatDetailTests(unittest.TestCase):
                 # A5 comes back: the non-A count does not move.
                 row_a = cycle(0)
 
-            # Two seats left and both are sweet ones, so every audience
-            # qualifies: the alert reports what is on sale, not what moved.
-            self.assertEqual(sale, ["2매이상", "기본", "명당"])
-            self.assertEqual(pair, ["2매이상", "기본", "명당"])
-            self.assertEqual(row_a, ["2매이상", "기본", "명당"])
+            # Legacy all-seat audiences retain their on-sale policy. Sweet
+            # seats J20/J21 never changed, so that audience hears nothing.
+            self.assertEqual(sale, ["2매이상", "기본"])
+            self.assertEqual(pair, ["2매이상", "기본"])
+            self.assertEqual(row_a, ["2매이상", "기본"])
             self.assertIn("잔여 좌석: 4/624석 (이전 2/624석)", pair_message)
             self.assertIn("변동 좌석수: 2석 → 4석", pair_message)
             self.assertIn("좌석 번호: B10 / C11 / J20~21", pair_message)
@@ -4453,7 +4453,7 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertIn("/help — 전체 명령어 보기", description)
             self.assertLess(len(description), 4096)
 
-    def test_coffee_command_shows_kofi_donation_link(self):
+    def test_coffee_command_shows_buy_me_a_coffee_donation_link(self):
         with tempfile.TemporaryDirectory() as temporary:
             config = dataclasses.replace(
                 make_config(Path(temporary)), subscriptions_enabled=True
@@ -4483,7 +4483,8 @@ class WatcherIntegrationTests(unittest.TestCase):
 
             self.assertEqual(replies[0][0], "111222")
             self.assertIn("커피 한 잔 후원", replies[0][1])
-            self.assertIn("https://example.invalid/support", replies[0][1])
+            self.assertIn("https://example.invalid/coffee", replies[0][1])
+            self.assertIn("Buy Me a Coffee", replies[0][1])
             self.assertIn("모든 알림 기능은 동일", replies[0][1])
 
     def test_telegram_commands_are_polled_while_cgv_scan_is_blocked(self):

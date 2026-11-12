@@ -78,7 +78,8 @@ TELEGRAM_FLOOD_WAIT_MARGIN_SECONDS = 1
 # frontier, which is where a new booking opening can first appear.
 SCAN_MODE_FULL = "full"
 SCAN_MODE_CURSOR = "cursor"
-SCAN_MODES = (SCAN_MODE_FULL, SCAN_MODE_CURSOR)
+SCAN_MODE_FRONTIER = "frontier"
+SCAN_MODES = (SCAN_MODE_FULL, SCAN_MODE_CURSOR, SCAN_MODE_FRONTIER)
 DEFAULT_SCAN_MODE = SCAN_MODE_CURSOR
 
 # Alert categories a broadcast can belong to.  "system" messages (fetch error
@@ -237,7 +238,7 @@ SEAT_DATE_GUIDE = (
     "/date 20261003 20261005 - 10월 3~5일 (양 끝 포함)\n"
     "/date_all - 날짜 제한 해제 (기본)\n\n"
     "날짜는 하이픈 없이 YYYYMMDD로 입력하세요. 알림 도착일이 아닌 CGV 상영일 기준입니다.\n"
-    "조회 범위는 기존처럼 오늘부터 28일이며, 기간이 지나도 설정은 자동 해제되지 않습니다.\n"
+    "운영 중인 조회 범위 안에서만 적용되며, 기간이 지나도 설정은 자동 해제되지 않습니다.\n"
     + SEAT_DATE_NOTE
 )
 
@@ -623,6 +624,9 @@ class Config:
     cgv_public_matrix_base_date: dt.date | None = None
     cgv_public_matrix_compare_date: dt.date | None = None
     multi_movie_enabled: bool = False
+    # Zero retains legacy combined scans. Positive values enable schedule-first
+    # polling and a separate minimum interval for each showing's seat work.
+    seat_poll_interval_seconds: int = 0
 
     @classmethod
     def from_env_file(
@@ -822,6 +826,12 @@ class Config:
                 minimum=0,
                 maximum=60,
             ),
+            seat_poll_interval_seconds=_parse_int(
+                value("SEAT_POLL_INTERVAL_SECONDS", "0"),
+                name="SEAT_POLL_INTERVAL_SECONDS",
+                minimum=0,
+                maximum=86400,
+            ),
             rate_limit_backoff_initial_seconds=_parse_int(
                 value("RATE_LIMIT_BACKOFF_INITIAL_SECONDS", "1800"),
                 name="RATE_LIMIT_BACKOFF_INITIAL_SECONDS",
@@ -942,16 +952,36 @@ class Config:
     def local_today(self) -> dt.date:
         return self.local_now().date()
 
-    def target_range(self, *, today: dt.date | None = None) -> tuple[dt.date, dt.date]:
+    def target_range(
+        self, *, today: dt.date | None = None, frontier: dt.date | None = None
+    ) -> tuple[dt.date, dt.date]:
+        start = (today or self.local_today()) if self.dynamic_date_window else self.target_start
+        if self.scan_mode == SCAN_MODE_FRONTIER:
+            # No future frontier: bootstrap from today, never fall back to a
+            # 28-day sweep. Freeze this boundary for the whole scan cycle.
+            end = max(frontier or start, start) + dt.timedelta(days=self.cursor_probe_days)
+            return start, end if self.dynamic_date_window else min(end, self.target_end)
         if not self.dynamic_date_window:
-            return self.target_start, self.target_end
-        start = today or self.local_today()
+            return start, self.target_end
         return start, start + dt.timedelta(days=self.target_window_days - 1)
 
-    def target_dates(self, *, today: dt.date | None = None) -> list[dt.date]:
-        start, end = self.target_range(today=today)
+    def target_dates(
+        self, *, today: dt.date | None = None, frontier: dt.date | None = None
+    ) -> list[dt.date]:
+        start, end = self.target_range(today=today, frontier=frontier)
         count = (end - start).days + 1
         return [start + dt.timedelta(days=offset) for offset in range(count)]
+
+    def scan_range_label(self, language: str = "ko") -> str:
+        if self.scan_mode == SCAN_MODE_FRONTIER:
+            days = self.cursor_probe_days
+            return (
+                f"From today through {days} days after the latest observed IMAX show date"
+                if language == "en" else
+                f"오늘부터 마지막으로 예매 오픈을 확인한 IMAX 상영일의 {days}일 뒤까지"
+            )
+        return (f"Within {self.target_window_days} days from today" if language == "en"
+                else f"오늘부터 {self.target_window_days}일")
 
 
 @dataclasses.dataclass(frozen=True, order=True)
@@ -1663,7 +1693,10 @@ class CgvClient:
             }
         )
         payload = self._get_json(
-            f"{self.config.seat_api_url}?{query}", referer=DEFAULT_SEAT_PAGE_URL
+            f"{self.config.seat_api_url}?{query}", referer=DEFAULT_SEAT_PAGE_URL,
+            # Split polling budgets one request before the next schedule scan;
+            # transport retries/redirects must not silently double that budget.
+            single_attempt=bool(self.config.seat_poll_interval_seconds),
         )
         return extract_seat_snapshot(
             payload, scheduled_remaining=session.remaining_seats
@@ -2927,14 +2960,26 @@ class StateStore(MovieStateMixin):
             return True
 
 
-def _session_line(session: BookingSession) -> str:
+def _session_movie_log_label(session: BookingSession, config: Config | None = None) -> str:
+    """Identify movies in logs without altering titles in outgoing messages."""
+    movie_no = session.movie_no or (config.movie_no if config else "")
+    title = session.movie_label
+    if not title and config and movie_no == config.movie_no:
+        title = config.movie_label
+    # API-supplied titles must not insert line breaks/control characters in logs.
+    title = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", title).split()) or "영화명 미확인"
+    movie_no = " ".join(re.sub(r"[\x00-\x1f\x7f]", " ", movie_no).split()) or "코드 미확인"
+    return f"[{title} ({movie_no})]"
+
+
+def _session_line(session: BookingSession, config: Config | None = None) -> str:
     details: list[str] = []
     if session.screen_name:
         details.append(session.screen_name)
     if session.remaining_seats is not None or session.total_seats is not None:
         details.append(f"좌석 {_seat_ratio(session)}")
     suffix = f" — {' / '.join(details)}" if details else ""
-    return f"• {session.date} {session.start_time}{suffix}"
+    return f"• {_session_movie_log_label(session, config)} {session.date} {session.start_time}{suffix}"
 
 
 def _seat_ratio(session: BookingSession, *, remaining: int | None = None) -> str:
@@ -3091,14 +3136,23 @@ def _available_seat_count(snapshot: SeatSnapshot) -> int:
 def _sweet_seats_available(
     previous: SeatSnapshot | None, current: SeatSnapshot
 ) -> tuple[SeatSnapshot | None, SeatSnapshot] | None:
-    """Snapshots to alert on while a sweet seat is on sale, or None."""
+    """Alert only when a newly available sweet seat is confirmed.
+
+    Compare seat identities, not totals: replacements at the same count
+    qualify, while removals, reordering and changes outside sweet spots do not.
+    The first complete map establishes the initial availability. The caller
+    preserves the last verified map across unsuccessful seat lookups.
+    """
 
     current_sweet = _sweet_seat_snapshot(current)
     if current_sweet is None or not current_sweet.available_seats:
         return None
-    return (
-        _sweet_seat_snapshot(previous) if previous is not None else None
-    ), current_sweet
+    previous_sweet = _sweet_seat_snapshot(previous) if previous is not None else None
+    if previous_sweet is not None and not (
+        set(current_sweet.available_seats) - set(previous_sweet.available_seats or ())
+    ):
+        return None
+    return previous_sweet, current_sweet
 
 
 def _available_seat_line(
@@ -3148,8 +3202,8 @@ def seat_change_message(
 ) -> str:
     previous_available, current_available = availability or (previous, current)
     ratio = _seat_ratio(session, remaining=current.total)
-    # The alert repeats while seats stay on sale, so the previous count is
-    # only worth printing when it actually differs.
+    # A newly available seat can replace another at the same total count;
+    # print a count comparison only when the count actually differs.
     if previous is not None and previous.total != current.total:
         ratio += f" (이전 {_seat_ratio(session, remaining=previous.total)})"
     lines = [
@@ -3381,6 +3435,14 @@ class Watcher(MovieWatcherMixin):
         self._delivery_thread: threading.Thread | None = None
         # Cycle 0 always sweeps the full window; a cursor scan runs in between.
         self._cycle_index = 0
+        # Only the CGV polling thread owns these. Pending jobs keep their FIFO
+        # position while their session data is refreshed by each schedule scan.
+        # After restart, jobs are rebuilt from schedules + durable seat baselines.
+        self._seat_pending: dict[str, BookingSession] = {}
+        self._seat_next_due: dict[str, float] = {}
+        self._seat_fresh: dict[str, BookingSession] = {}
+        self._seat_epoch: float | None = None
+        self._last_seat_request_started_at: float | None = None
         self._command_poll_failures = 0
         # Drafted announcement awaiting confirmation; in memory only, so a
         # restart drops it rather than sending something the operator forgot.
@@ -3871,7 +3933,8 @@ class Watcher(MovieWatcherMixin):
         changes; a periodic full scan appends the rest of the window.
         """
 
-        window = self.config.target_dates(today=today)
+        frontier = self.state.frontier_date
+        window = self.config.target_dates(today=today, frontier=frontier)
         if not window:
             return ScanPlan(dates=tuple(window), full_scan=True)
 
@@ -3888,7 +3951,6 @@ class Watcher(MovieWatcherMixin):
                         ordered.append(date)
             return tuple(ordered)
 
-        frontier = self.state.frontier_date
         # No frontier yet (first run, or a wiped volume) means there is nothing
         # to probe past, so the window has to be swept once to establish one.
         if frontier is None:
@@ -3909,6 +3971,15 @@ class Watcher(MovieWatcherMixin):
         # that are closest to starting.
         open_dates = [date for date in window if date <= open_end]
         remaining_dates = [date for date in window if date > probe_end]
+        if self.config.scan_mode == SCAN_MODE_FRONTIER:
+            # Every cycle covers this bounded window. In particular periodic
+            # sweeps, persisted failed dates and discovery cannot widen it.
+            # A hit advances the boundary on the NEXT cycle; no forward walk.
+            return ScanPlan(
+                dates=ordered_unique(probe_dates, retry_dates, remaining_dates, open_dates),
+                full_scan=True,
+                probe_end=probe_end,
+            )
         full_scan = (
             self.config.scan_mode == SCAN_MODE_FULL
             or self._cycle_index % self.config.full_scan_every_cycles == 0
@@ -4902,7 +4973,8 @@ class Watcher(MovieWatcherMixin):
             return (
                 "📅 현재 잔여좌석 상영 날짜: "
                 + _seat_date_label(self.state.seat_date_range(chat_id))
-                + "\n\n" + SEAT_DATE_GUIDE,
+                + "\n\n" + SEAT_DATE_GUIDE
+                + f"\n조회 범위: {self.config.scan_range_label()}",
                 False,
             )
         fields = body.split()
@@ -4927,7 +4999,7 @@ class Watcher(MovieWatcherMixin):
         return (
             ("✅ 잔여좌석 상영 날짜를 변경했습니다." if changed else "📅 이미 설정된 상영 날짜입니다.")
             + f"\n→ {label}\n{SEAT_DATE_NOTE}{note}"
-            + "\n오늘부터 28일 조회 범위 안에서 적용됩니다. 설정 해제: /date_all",
+            + f"\n조회 범위: {self.config.scan_range_label()}. 설정 해제: /date_all",
             changed,
         )
 
@@ -5220,7 +5292,7 @@ class Watcher(MovieWatcherMixin):
                     "🎬 용아맥 오디세이 알림 봇\n\n"
                     "CGV 용산아이파크몰 IMAX의 오디세이 예매 오픈과 "
                     "예매 가능한 좌석을 확인해 알려주는 비공식 봇입니다.\n"
-                    "한국시간 기준 오늘부터 28일간의 상영 회차를 감시합니다.\n\n"
+                    f"한국시간 기준 {self.config.scan_range_label()}의 상영 회차를 감시합니다.\n\n"
                     "🔔 알려드리는 내용\n"
                     "• 새 IMAX 상영 회차 예매 오픈\n"
                     f"• 예매 가능한 {'명당' if self.config.seat_alert_sweet_only else 'A열 제외'} 좌석 (취소표 포함)\n"
@@ -5252,7 +5324,7 @@ class Watcher(MovieWatcherMixin):
                     "• /date 20261003 — 10월 3일 포함 이후\n"
                     "• /date 20261003 20261005 — 10월 3~5일 (양 끝 포함)\n"
                     "• /date_all — 날짜 제한 해제 (기본)\n"
-                    "※ 하이픈 없이 YYYYMMDD 입력. CGV 상영일 기준이며 오늘부터 28일 조회 범위 안에서 적용. "
+                    "※ 하이픈 없이 YYYYMMDD 입력. CGV 상영일 기준이며 운영 중인 조회 범위 안에서 적용. "
                     "기간이 지나도 자동 해제되지 않으며 신규 오픈에는 날짜 제한 없음\n\n"
                     "🕒 잔여좌석 상영 시간 (선택 사항)\n"
                     "• /time — 현재 설정과 사용 방법\n"
@@ -5300,8 +5372,8 @@ class Watcher(MovieWatcherMixin):
             elif command in {"/coffee", "/donate"}:
                 reply = (
                     "☕ 개발자에게 커피 한 잔 후원하기\n\n"
-                    "용아맥 알림 봇이 도움이 되었다면 Ko-fi에서 후원할 수 있어요.\n"
-                    "https://example.invalid/support\n\n"
+                    "용아맥 알림 봇이 도움이 되었다면 Buy Me a Coffee에서 후원할 수 있어요.\n"
+                    "https://example.invalid/coffee\n\n"
                     "후원 여부와 관계없이 모든 알림 기능은 동일하게 제공됩니다."
                 )
             else:
@@ -5401,6 +5473,7 @@ class Watcher(MovieWatcherMixin):
             snapshot = snapshots.get(key)
             remaining = snapshot.total if snapshot else session.remaining_seats
             tally.verdicts.append(
+                f"{_session_movie_log_label(session, self.config)} "
                 f"{session.date[5:]} {session.start_time} "
                 f"{remaining if remaining is not None else '?'}"
                 f"/{session.total_seats or '?'} "
@@ -5425,13 +5498,11 @@ class Watcher(MovieWatcherMixin):
         errors: dict[dt.date, str],
         tally: "_CycleTally",
     ) -> None:
-        """Finish each date completely before moving to the next.
+        """Detect openings per date, optionally deferring seat work.
 
-        Probe dates just beyond the booking frontier are still requested first,
-        so a new opening is discovered before anything else runs. After that,
-        each date is closed out where it is read — schedule, seat detail, alert,
-        save — because a cancellation ticket is worth little by the time the
-        rest of the window has been swept.
+        Split polling never reads seat maps here: all dates' openings must be
+        discovered before slower seat work. Legacy combined scans still finish
+        each date's schedule, seat detail, alerts and save before moving on.
         """
 
         for index, show_date in enumerate(dates):
@@ -5551,13 +5622,96 @@ class Watcher(MovieWatcherMixin):
                     session for session in sessions if session not in new_sessions
                 ]
                 if new_sessions:
-                    self._alert_for_sessions(new_sessions, tally)
+                    if self.config.seat_poll_interval_seconds:
+                        self._alert_new_sessions_only(new_sessions, tally)
+                    else:
+                        self._alert_for_sessions(new_sessions, tally)
                     # Persist open alerts before spending time on cancellation
                     # tickets, both for priority and crash-safe de-duplication.
                     self._flush_state(tally)
                 if existing_sessions:
-                    self._alert_for_sessions(existing_sessions, tally)
+                    if self.config.seat_poll_interval_seconds:
+                        if not self.config.open_only_mode:
+                            self._queue_seat_checks(existing_sessions)
+                    else:
+                        self._alert_for_sessions(existing_sessions, tally)
             self._flush_state(tally)
+
+    def _queue_seat_checks(self, sessions: Sequence[BookingSession]) -> None:
+        for session in sessions:
+            key = session.notification_key(site_no=self.config.site_no, movie_no=self.config.movie_no)
+            self._seat_fresh[key] = session
+            if key in self._seat_pending:
+                # Assigning an existing dict key preserves its FIFO position.
+                self._seat_pending[key] = session
+
+    def _run_due_seat_checks(
+        self, dates: Sequence[dt.date], errors: Mapping[dt.date, str],
+        tally: "_CycleTally", *, deadline: float,
+    ) -> int:
+        """Use time left before the next schedule scan, retaining unfinished jobs.
+
+        This is cooperative, not a second HTTP worker: both APIs retain the
+        same request-spacing guard and can never create parallel CGV bursts.
+        Failed-date jobs wait for a fresh successful schedule before processing.
+        """
+        requested = {day.isoformat() for day in dates}
+        failed = {day.isoformat() for day in errors}
+        for key in list(self._seat_next_due):
+            day = key.split(":")[2]
+            if day not in requested or (day not in failed and key not in self._seat_fresh):
+                self._seat_next_due.pop(key, None)
+        for key, session in list(self._seat_pending.items()):
+            if session.date not in requested or (session.date not in failed and key not in self._seat_fresh):
+                self._seat_pending.pop(key, None)
+
+        processed = 0
+        # Leave room for a complete request timeout, the shared pacing delay,
+        # and local persistence. Do not start a seat request at the minute edge.
+        reserve = self.config.request_timeout_seconds + self.config.cgv_request_spacing_seconds + 1
+        for key, session in self._seat_fresh.items():
+            if key not in self._seat_pending and self._seat_next_due.get(key, 0.0) + reserve < deadline:
+                self._seat_pending[key] = session
+        now = time.monotonic()
+        # Ready jobs retain FIFO order. A job due a few seconds later may use
+        # this cycle's idle time instead of slipping to a third-minute scan.
+        jobs = sorted(self._seat_pending.items(),
+                      key=lambda item: max(now, self._seat_next_due.get(item[0], 0.0)))
+        for key, session in jobs:
+            if tally.rate_limited or self._seat_lookup_paused():
+                break
+            if key not in self._seat_fresh:
+                continue
+            due = self._seat_next_due.get(key, 0.0)
+            started = max(time.monotonic(), due)
+            if started + reserve >= deadline:
+                break
+            if due > time.monotonic():
+                time.sleep(max(0.0, due - time.monotonic()))
+            if (self.config.multi_movie_enabled and not self.state.anyone_wants_movie(session.movie_no)):
+                self._seat_pending.pop(key, None)
+                continue
+            current, _closed = self._split_closed_sessions([session])
+            if not current:
+                self._seat_pending.pop(key, None)
+                self._seat_next_due.pop(key, None)
+                continue
+            started = time.monotonic()
+            if started + reserve >= deadline:
+                break
+            self._last_seat_request_started_at = None
+            self._alert_for_sessions([session], tally)
+            self._flush_state(tally)
+            self._seat_pending.pop(key, None)
+            # Count from the actual HTTP attempt, after the shared pacing wait.
+            # Using the job's earlier start could make the next request too soon
+            # when that next schedule scan happens to finish faster.
+            checked_at = self._last_seat_request_started_at
+            self._seat_next_due[key] = (
+                started if checked_at is None else checked_at
+            ) + self.config.seat_poll_interval_seconds
+            processed += 1
+        return processed
 
     def _forces_seat_recheck(self, show_date: dt.date, today: dt.date) -> bool:
         """Whether this date's seats are re-read even with an unchanged total.
@@ -5582,7 +5736,13 @@ class Watcher(MovieWatcherMixin):
             cycles = self.config.seat_recheck_rotate_cycles
             # Slotting by the date keeps a showing in the same slot across
             # restarts, so no date can be starved by an unlucky ordering.
-            return show_date.toordinal() % cycles == self._cycle_index % cycles
+            if self.config.seat_poll_interval_seconds and self._seat_epoch is not None:
+                # A 60-second schedule cycle must not double the previous
+                # 120-second rotation rate for unchanged seat counts.
+                slot = int((time.monotonic() - self._seat_epoch) // self.config.seat_poll_interval_seconds)
+            else:
+                slot = self._cycle_index
+            return show_date.toordinal() % cycles == slot % cycles
         return False
 
     def _alert_for_sessions(
@@ -5660,6 +5820,7 @@ class Watcher(MovieWatcherMixin):
                 # comparisons need.  Until it exists there is nothing to tell
                 # a /seat_sweet or /count_2 subscriber apart by.
                 or not previous.seat_map_complete
+                or (self.config.seat_alert_sweet_only and previous.available_seats is None)
             )
             # A map CGV will not render must not be re-requested every minute,
             # which is what the deferral backoff below is for.
@@ -5693,6 +5854,7 @@ class Watcher(MovieWatcherMixin):
             for index, session in enumerate(seat_candidates):
                 key = session_keys[session]
                 self._wait_for_cgv_request_slot()
+                self._last_seat_request_started_at = time.monotonic()
                 try:
                     snapshots[key] = self.cgv.fetch_seat_snapshot(session)
                     if session.screen_no and session.screen_sequence:
@@ -5702,7 +5864,8 @@ class Watcher(MovieWatcherMixin):
                     message = str(exc)
                     tally.seat_detail_errors += 1
                     tally.seat_detail_error_sample = (
-                        tally.seat_detail_error_sample or message
+                        tally.seat_detail_error_sample
+                        or f"{_session_line(session, self.config)}: {message}"
                     )
                     snapshots[key] = SeatSnapshot(
                         total=session.remaining_seats or 0
@@ -5731,7 +5894,7 @@ class Watcher(MovieWatcherMixin):
                     tally.seat_detail_errors += 1
                     tally.seat_detail_error_sample = (
                         tally.seat_detail_error_sample
-                        or f"예상하지 못한 좌석 조회 오류: {type(exc).__name__}"
+                        or f"{_session_line(session, self.config)}: 예상하지 못한 좌석 조회 오류: {type(exc).__name__}"
                     )
                     snapshots[key] = SeatSnapshot(
                         total=session.remaining_seats or 0
@@ -5753,7 +5916,8 @@ class Watcher(MovieWatcherMixin):
                     key in previously_notified
                     and snapshot.total > 0
                     and not snapshot.should_suppress
-                    and not snapshot.seat_map_complete
+                    and (not snapshot.seat_map_complete
+                         or (self.config.seat_alert_sweet_only and snapshot.available_seats is None))
                 )
                 changed = (
                     self.state.note_deferred(
@@ -5786,7 +5950,7 @@ class Watcher(MovieWatcherMixin):
             if self.dry_run:
                 self.logger.info("드라이런: 새 회차 %d개(메시지/상태 저장 생략)", len(new_sessions))
                 for session in new_sessions:
-                    self.logger.info("드라이런 회차: %s", _session_line(session))
+                    self.logger.info("드라이런 회차: %s", _session_line(session, self.config))
                 tally.new_sessions += len(new_sessions)
             else:
                 for text, chunk_sessions in message_chunks(
@@ -5840,10 +6004,8 @@ class Watcher(MovieWatcherMixin):
                     tally.dirty = True
                 continue
 
-            # Most showings sit sold out cycle after cycle now that the alert
-            # no longer waits for a change.  Log the moment a showing enters
-            # an excluded state, not every minute it stays there; the DEBUG
-            # verdict line still carries the full per-cycle census.
+            # Log transitions into excluded states, not every unchanged scan;
+            # the DEBUG verdict line still carries the per-cycle census.
             changed = previous is None or _seat_snapshot_changed(
                 previous, current
             )
@@ -5854,7 +6016,7 @@ class Watcher(MovieWatcherMixin):
                 if changed:
                     self.logger.info(
                         "제외: %s 잔여 좌석이 0석입니다.",
-                        _session_line(session),
+                        _session_line(session, self.config),
                     )
                 if not self.dry_run:
                     self.state.set_seat_snapshot(key, current)
@@ -5867,7 +6029,7 @@ class Watcher(MovieWatcherMixin):
                 if changed:
                     self.logger.info(
                         "제외: %s %s",
-                        _session_line(session),
+                        _session_line(session, self.config),
                         current.suppression_reason,
                     )
                 if not self.dry_run:
@@ -5875,20 +6037,35 @@ class Watcher(MovieWatcherMixin):
                     tally.dirty = True
                 continue
 
+            sweet_delivery = _sweet_seats_available(previous, current)
+            if self.config.seat_alert_sweet_only:
+                if not current.seat_map_complete or current.available_seats is None:
+                    # Do not replace a verified baseline with a timeout or an
+                    # unreadable map, otherwise recovery resends the old seats.
+                    verdicts[key] = "보류·명당 좌석 미확인"
+                    tally.deferred_keys.add(key)
+                    continue
+                if sweet_delivery is None:
+                    # Save removals too: a seat that disappears and later
+                    # returns should be announced again. No extra API call.
+                    verdicts[key] = "변화없음·새 명당 좌석 없음"
+                    if not self.dry_run:
+                        self.state.set_seat_snapshot(key, current)
+                        tally.dirty = True
+                    continue
+
             if not current.alertable:
                 verdicts[key] = "보류·A열 여부 미확인"
                 tally.deferred_keys.add(key)
                 if changed:
                     self.logger.info(
                         "보류: %s A열 여부 판별 실패 후 잔여 6석 이하입니다.",
-                        _session_line(session),
+                        _session_line(session, self.config),
                     )
                 continue
 
-            # Seats on sale are worth announcing whether or not the count
-            # moved since the last look: the subscriber wants to know a seat
-            # is bookable now, not that it changed.  A genuine change always
-            # goes out; only repeats of an unchanged showing can be throttled.
+            # Legacy non-sweet alerts retain their repeat setting. Sweet
+            # alerts require newly available seat identities, regardless of it.
             if not changed and not self.state.seat_alert_is_due(
                 key, self.config.local_now(), self.config.seat_alert_repeat_minutes
             ):
@@ -5911,7 +6088,7 @@ class Watcher(MovieWatcherMixin):
             if self.dry_run:
                 self.logger.info(
                     "드라이런 예매 가능 좌석: %s (%d석)%s",
-                    _session_line(session),
+                    _session_line(session, self.config),
                     current.total,
                     unclassified,
                 )
@@ -5941,7 +6118,6 @@ class Watcher(MovieWatcherMixin):
                 )
             else:
                 delivered = failed = total = 0
-            sweet_delivery = _sweet_seats_available(previous, current)
             open_sweet = (
                 _available_seat_count(sweet_delivery[1]) if sweet_delivery else 0
             )
@@ -5984,7 +6160,7 @@ class Watcher(MovieWatcherMixin):
                 if self._delivery_worker_running():
                     self.logger.info(
                         "좌석 대기열: %s (%d석)%s, 대상 %d명",
-                        _session_line(session),
+                        _session_line(session, self.config),
                         current.total,
                         unclassified,
                         total,
@@ -5992,7 +6168,7 @@ class Watcher(MovieWatcherMixin):
                 else:
                     self.logger.info(
                         "전송: 예매 가능 좌석 %s (%d석)%s, 성공 %d명, 실패 %d명",
-                        _session_line(session),
+                        _session_line(session, self.config),
                         current.total,
                         unclassified,
                         delivered,
@@ -6036,6 +6212,10 @@ class Watcher(MovieWatcherMixin):
     def run_cycle(self) -> CycleResult:
         if self._cgv_recovery_blocks_scan():
             return CycleResult(0, 0, 0, 0, cgv_paused=True)
+        cycle_started = time.monotonic()
+        self._seat_fresh.clear()
+        if self._seat_epoch is None:
+            self._seat_epoch = cycle_started
         # Snapshot before sending anything this cycle. A fresh failure should
         # wait until the next cycle instead of being retried immediately.
         pending_retries = (
@@ -6046,7 +6226,8 @@ class Watcher(MovieWatcherMixin):
         today = self.config.local_today()
         plan = self._plan_scan(today)
         if self.config.multi_movie_enabled and not self.state.movie_catalog_ready():
-            plan = ScanPlan(dates=tuple(self.config.target_dates(today=today)), full_scan=True)
+            plan = ScanPlan(dates=tuple(self.config.target_dates(
+                today=today, frontier=self.state.frontier_date)), full_scan=True)
         dates = list(plan.dates)
         tally = _CycleTally()
         pruned_records = 0 if self.dry_run else self.state.prune_expired(today)
@@ -6076,7 +6257,9 @@ class Watcher(MovieWatcherMixin):
             # in steady state it never moves, so it was invisible exactly when
             # someone wants to know how far booking currently reaches.
             "조회 시작: %s 모드, %d일 (%s~%s), 예매 열린 마지막 날 %s",
-            "전체" if plan.full_scan else "커서",
+            (f"오픈일+{self.config.cursor_probe_days}일 제한"
+             if self.config.scan_mode == SCAN_MODE_FRONTIER
+             else "전체" if plan.full_scan else "커서"),
             len(dates),
             min(dates).isoformat() if dates else "-",
             max(dates).isoformat() if dates else "-",
@@ -6104,6 +6287,20 @@ class Watcher(MovieWatcherMixin):
         else:
             self._scan_and_alert(dates, errors, tally)
 
+        if self.config.seat_poll_interval_seconds and not self.config.open_only_mode:
+            self.logger.info(
+                "신규 일정 확인 완료: %.1f초, 신규 %d개, 이전 주기 이월 좌석 작업 %d개",
+                time.monotonic() - cycle_started, tally.new_sessions, len(self._seat_pending),
+            )
+            processed = self._run_due_seat_checks(
+                dates, errors, tally,
+                deadline=cycle_started + self.config.poll_interval_seconds,
+            )
+            self.logger.info(
+                "잔여좌석 확인: %d회차 처리, %d회차 다음 주기로 이월 (회차별 최소 %d초 간격)",
+                processed, len(self._seat_pending), self.config.seat_poll_interval_seconds,
+            )
+
         if tally.latest_session_date:
             try:
                 observed = dt.date.fromisoformat(tally.latest_session_date)
@@ -6126,6 +6323,8 @@ class Watcher(MovieWatcherMixin):
                 tally.seat_detail_error_sample,
                 "차단 중에는 새 좌석 알림 보류, 신규 오픈 조회 유지"
                 if self._seat_lookup_paused()
+                else "명당 좌석 확인 전까지 좌석 알림 보류, 이전 좌석 목록 유지"
+                if self.config.seat_alert_sweet_only
                 else "6석 이하는 보류, 7석 이상은 전체 잔여 수 기준 알림",
             )
 
@@ -6438,9 +6637,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.error("%s", exc)
         return 2
 
-    range_start, range_end = config.target_range()
+    range_start, range_end = config.target_range(frontier=watcher.state.frontier_date)
     range_label = (
-        f"오늘부터 {config.target_window_days}일(매일 자동 갱신)"
+        f"{config.scan_range_label()}(자동 갱신)"
         if config.dynamic_date_window
         else f"{range_start}~{range_end}"
     )
@@ -6455,11 +6654,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         config.poll_interval_seconds,
     )
     logger.info("CGV 로그인 토큰과 로그인 쿠키는 사용하지 않습니다.")
+    if config.seat_poll_interval_seconds:
+        logger.info(
+            "조회 주기 분리: 신규 일정 %d초, 잔여좌석 회차별 최소 %d초; 신규 일정 우선, 미처리 좌석은 이월",
+            config.poll_interval_seconds, config.seat_poll_interval_seconds,
+        )
     if config.multi_movie_enabled:
         logger.info("다중 영화 운영: 극장별 일정 조회, IMAX만 추출, /movies 영화 선택 활성화 (최초 목록 %s)",
                     "완료" if watcher.state.movie_catalog_ready() else "수집 중")
     if config.seat_alert_sweet_only:
-        logger.info("잔여좌석 명당 전용 운영: 모든 구독자에게 명당만 알림, 신규 오픈 좌석 제한 없음")
+        logger.info("잔여좌석 명당 전용 운영: 새 명당 좌석이 생길 때만 알림, 동일·감소·명당 밖 변화 생략, 신규 오픈 좌석 제한 없음")
     if config.open_only_mode:
         logger.info("신규 오픈 전용 운영: 일정 API만 조회, 좌석 API·취소표 알림 중단")
     else:
