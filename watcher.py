@@ -8,6 +8,7 @@ credentials are neither accepted nor sent.
 from __future__ import annotations
 
 import argparse
+import calendar
 import concurrent.futures
 import copy
 import dataclasses
@@ -80,7 +81,13 @@ TELEGRAM_FLOOD_WAIT_MARGIN_SECONDS = 1
 SCAN_MODE_FULL = "full"
 SCAN_MODE_CURSOR = "cursor"
 SCAN_MODE_FRONTIER = "frontier"
-SCAN_MODES = (SCAN_MODE_FULL, SCAN_MODE_CURSOR, SCAN_MODE_FRONTIER)
+SCAN_MODE_MONTHLY = "monthly"
+MONTHLY_NEAR_DAYS = 7
+MONTHLY_ROTATING_DAYS = 9
+# Divide the same nine distant requests between priority dates and the sweep.
+MONTHLY_DATE_FOCUS_SLOTS = 6
+MONTHLY_SCHEDULE_BUDGET = MONTHLY_NEAR_DAYS + MONTHLY_ROTATING_DAYS
+SCAN_MODES = (SCAN_MODE_FULL, SCAN_MODE_CURSOR, SCAN_MODE_FRONTIER, SCAN_MODE_MONTHLY)
 DEFAULT_SCAN_MODE = SCAN_MODE_CURSOR
 
 # Alert categories a broadcast can belong to.  "system" messages (fetch error
@@ -325,6 +332,11 @@ FORWARD_MAX_CHARS = 500
 # Recent senders, so a reply can name who it reached even before they
 # subscribe.  In memory: a restart just loses the convenience.
 FORWARD_RECENT_SENDERS = 200
+# A refused operator command is reported to the operator, a few per chat per
+# hour, so someone probing the bot cannot flood the operator's inbox.
+REFUSED_COMMAND_ALERT_MAX_PER_HOUR = 3
+# Chats remembered for that cap; older ones are pruned past this size.
+REFUSED_COMMAND_TRACKED_CHATS = 500
 REPLY_HEADER = "💬 운영자 답장"
 REPLY_GUIDE = (
     "구독자 한 명에게 답장합니다.\n"
@@ -630,6 +642,10 @@ class Config:
     # Zero retains legacy combined scans. Positive values enable schedule-first
     # polling and a separate minimum interval for each showing's seat work.
     seat_poll_interval_seconds: int = 0
+    monthly_priority_date: dt.date | None = None
+    monthly_priority_from: dt.date | None = None
+    monthly_pin_movie_no: str = ""
+    monthly_follow_movies: tuple[str, ...] = ()
 
     @classmethod
     def from_env_file(
@@ -705,6 +721,12 @@ class Config:
             if item.strip()
         )
 
+        pin_movie = value("MONTHLY_PIN_MOVIE_NO")
+        follow = tuple(dict.fromkeys(x.strip() for x in value("MONTHLY_FOLLOW_MOVIES").split(",") if x.strip()))
+        if pin_movie or follow:
+            if (not value("MONTHLY_PRIORITY_DATE") or not pin_movie or not follow
+                    or any(not re.fullmatch(r"[0-9]{1,20}", n) for n in (pin_movie, *follow))):
+                raise ConfigurationError("자동 전환에는 MONTHLY_PRIORITY_DATE, MONTHLY_PIN_MOVIE_NO 및 MONTHLY_FOLLOW_MOVIES의 영화 번호가 필요합니다.")
         volume_mount = value("RAILWAY_VOLUME_MOUNT_PATH")
         state_dir_value = value("STATE_DIR", volume_mount)
         log_dir_value = value("LOG_DIR", volume_mount)
@@ -879,6 +901,12 @@ class Config:
                 name="SEAT_ALERT_SWEET_ONLY",
             ),
             scan_mode=_parse_scan_mode(value("SCAN_MODE", DEFAULT_SCAN_MODE)),
+            monthly_pin_movie_no=pin_movie,
+            monthly_follow_movies=follow,
+            monthly_priority_date=(_parse_date(pin, name="MONTHLY_PRIORITY_DATE")
+                                   if (pin := value("MONTHLY_PRIORITY_DATE")) else None),
+            monthly_priority_from=(_parse_date(first, name="MONTHLY_PRIORITY_FROM")
+                                   if (first := value("MONTHLY_PRIORITY_FROM")) else None),
             booking_close_margin_minutes=_parse_int(
                 value("BOOKING_CLOSE_MARGIN_MINUTES", "0"),
                 name="BOOKING_CLOSE_MARGIN_MINUTES",
@@ -955,6 +983,14 @@ class Config:
     def local_today(self) -> dt.date:
         return self.local_now().date()
 
+    def opening_targets(self) -> tuple[tuple[str, dt.date], ...]:
+        pin, primary = self.monthly_priority_date, self.monthly_pin_movie_no
+        if not (self.scan_mode == SCAN_MODE_MONTHLY and self.multi_movie_enabled
+                and pin and primary and self.monthly_follow_movies):
+            return ()
+        return ((primary, pin),) + tuple((n, self.monthly_priority_from or pin)
+                                        for n in self.monthly_follow_movies if n != primary)
+
     def target_range(
         self, *, today: dt.date | None = None, frontier: dt.date | None = None
     ) -> tuple[dt.date, dt.date]:
@@ -966,6 +1002,10 @@ class Config:
             return start, end if self.dynamic_date_window else min(end, self.target_end)
         if not self.dynamic_date_window:
             return start, self.target_end
+        if self.scan_mode == SCAN_MODE_MONTHLY:
+            month = start.month % 12 + 1
+            year = start.year + (month == 1)
+            return start, dt.date(year, month, min(start.day, calendar.monthrange(year, month)[1]))
         return start, start + dt.timedelta(days=self.target_window_days - 1)
 
     def target_dates(
@@ -976,6 +1016,11 @@ class Config:
         return [start + dt.timedelta(days=offset) for offset in range(count)]
 
     def scan_range_label(self, language: str = "ko") -> str:
+        if self.scan_mode == SCAN_MODE_MONTHLY:
+            if not self.dynamic_date_window:
+                return f"{self.target_start} ~ {self.target_end}"
+            return ("Today through the same date next month (or month-end), inclusive"
+                    if language == "en" else "오늘부터 다음 달 같은 날짜까지 포함 (그 날짜가 없으면 말일까지)")
         if self.scan_mode == SCAN_MODE_FRONTIER:
             days = self.cursor_probe_days
             return (
@@ -2605,6 +2650,16 @@ class StateStore(MovieStateMixin):
             bucket = self.data.setdefault("failed_schedule_dates", {})
             return bucket.pop(show_date.isoformat(), None) is not None
 
+    def monthly_last_date(self, *, priority: bool = False, seats: bool = False) -> dt.date | None:
+        with self._lock:
+            key = "monthly_seat_last_date" if seats else "monthly_priority_last_date" if priority else "monthly_last_date"
+            return _parse_show_date(str(self.data.get(key, "")))
+
+    def set_monthly_last_date(self, day: dt.date, *, priority: bool = False, seats: bool = False) -> None:
+        with self._lock:
+            key = "monthly_seat_last_date" if seats else "monthly_priority_last_date" if priority else "monthly_last_date"
+            self.data[key] = day.isoformat()
+
     def failed_schedule_dates(self) -> tuple[dt.date, ...]:
         with self._lock:
             bucket = self.data.setdefault("failed_schedule_dates", {})
@@ -3387,6 +3442,11 @@ class ScanPlan:
     open_end: dt.date | None = None
     window_end: dt.date | None = None
     probe_end: dt.date | None = None
+    monthly_rotation: tuple[dt.date, ...] = ()
+    priority_dates: tuple[dt.date, ...] = ()
+    priority_rotation: tuple[dt.date, ...] = ()
+    movie_targets: tuple[tuple[str, dt.date], ...] = ()
+    seat_rotation: tuple[dt.date, ...] = ()
 
     def probe_hit(self, latest_session_date: str) -> bool:
         if self.open_end is None or not latest_session_date:
@@ -3506,10 +3566,12 @@ class Watcher(MovieWatcherMixin):
         self._notice_draft: tuple[str, dt.datetime] | None = None
         self._forwarded_at: dict[str, list[dt.datetime]] = {}
         self._recent_senders: dict[str, str] = {}
+        self._refused_reported_at: dict[str, list[dt.datetime]] = {}
         self._recovery_payloads: dict[dt.date, Any] = {}
         self._header_probe_checked = False
         self.state.load()
         self.state.configure_movies(config.movie_no, config.movie_label)
+        self.state.configure_opening_watch(config)
         # Validate a persisted wait before any sender can start (fail closed).
         self.state.telegram_send_retry_at()
         if not self.state.subscribers_initialized:
@@ -4015,6 +4077,56 @@ class Watcher(MovieWatcherMixin):
             self._delivery_wake_event.clear()
             self._delivery_wake_event.wait(wait_seconds)
 
+    def _plan_movie_ranges(self, window, targets) -> ScanPlan:
+        observed = self.state.observed_movie_dates()
+        gaps, anchors = set(), set()
+        for number, start in targets:
+            known = observed.get(number, set())
+            missing = [d for d in window if d >= start and d.isoformat() not in known]
+            if missing:
+                gaps.update(missing)
+                anchors.add(missing[0])
+
+        seat_days, other = [], []
+        cutoff = self.config.local_now() + dt.timedelta(minutes=self.config.booking_close_margin_minutes)
+        for day in window:
+            if day in gaps:
+                continue  # The same fresh schedule also feeds seat checks.
+            day_text = day.isoformat()
+            shows = () if self.config.open_only_mode else self.state.cached_show_times(day_text)
+            wanted = False
+            for number, start_time in shows:
+                starts = BookingSession(day_text, start_time).start_datetime(self.config.timezone_name)
+                if (starts is not None and starts > cutoff
+                        and self.state.has_seat_audience(number, day_text, start_time)):
+                    wanted = True
+                    break
+            (seat_days if wanted else other).append(day)
+
+        def rotate(days, count, last):
+            if count >= len(days):
+                return tuple(days)
+            if last is not None:
+                days = [d for d in days if d > last] + [d for d in days if d <= last]
+            return tuple(days[:max(0, count)])
+
+        # Reserve progress for both known shows and the rest of the month on busy cycles.
+        budget = MONTHLY_SCHEDULE_BUDGET
+        gap_slots = budget - bool(seat_days) - bool(other)
+        # A very large configured movie list must still respect the total budget.
+        if len(anchors) >= gap_slots:
+            anchors.clear()
+        page = rotate(sorted(gaps - anchors), gap_slots - len(anchors),
+                      self.state.monthly_last_date(priority=True))
+        priority = tuple(sorted(anchors.union(page)))
+        seats = rotate(seat_days, budget - len(priority) - bool(other),
+                       self.state.monthly_last_date(seats=True))
+        sweep = rotate(other, budget - len(priority) - len(seats), self.state.monthly_last_date())
+        dates = priority + seats + sweep
+        return ScanPlan(dates=dates, full_scan=len(dates) == len(window), window_end=window[-1],
+                        movie_targets=targets, priority_dates=priority, priority_rotation=page,
+                        seat_rotation=seats, monthly_rotation=sweep)
+
     def _plan_scan(self, today: dt.date) -> ScanPlan:
         """Choose the dates to request this cycle.
 
@@ -4027,6 +4139,37 @@ class Watcher(MovieWatcherMixin):
         window = self.config.target_dates(today=today, frontier=frontier)
         if not window:
             return ScanPlan(dates=tuple(window), full_scan=True)
+
+        if self.config.scan_mode == SCAN_MODE_MONTHLY:
+            near = window[:MONTHLY_NEAR_DAYS]
+            distant = window[MONTHLY_NEAR_DAYS:]
+            pin = self.config.monthly_priority_date
+            first = self.config.monthly_priority_from
+            if targets := self.config.opening_targets():
+                return self._plan_movie_ranges(window, targets)
+            pinned = [pin] if pin in window else []
+            if first in window and first != pin:
+                pinned.append(first)
+            focus = [d for d in window if d > first and d != pin] if first and window[0] < first else []
+            candidates = [d for d in focus if d not in near]
+            slots = MONTHLY_DATE_FOCUS_SLOTS - sum(d in distant for d in pinned)
+            if len(candidates) > slots:
+                prev = self.state.monthly_last_date(priority=True)
+                if prev is not None:
+                    candidates = [d for d in candidates if d > prev] or candidates
+            focus_batch = candidates[:slots]
+            priority = tuple(pinned + [d for d in focus if d in near] + focus_batch)
+            leading = priority + tuple(d for d in near if d not in priority)
+
+            far = [d for d in reversed(distant) if d not in priority]
+            last = self.state.monthly_last_date()
+            if last is not None:
+                far = [day for day in far if day < last] + [day for day in far if day >= last]
+            budget = MONTHLY_ROTATING_DAYS - sum(d in distant for d in priority)
+            batch = tuple(far[:budget])
+            return ScanPlan(leading + batch, full_scan=len(batch) == len(far),
+                            window_end=window[-1], monthly_rotation=batch,
+                            priority_dates=priority, priority_rotation=tuple(focus_batch))
 
         retry_set = set(self.state.failed_schedule_dates())
         retry_dates = [date for date in window if date in retry_set]
@@ -4231,6 +4374,128 @@ class Watcher(MovieWatcherMixin):
 
         operator = str(self.config.telegram_chat_id or "").strip()
         return (operator,) if operator else ()
+
+    def _operator_refusal_reason(
+        self, message: Mapping[str, Any], chat_id: str, chat_type: str
+    ) -> str | None:
+        """Why a command was not typed by the operator in person, or None.
+
+        The chat id alone is not enough: if TELEGRAM_CHAT_ID points at a
+        group, every member of that group writes from the same chat id.  So
+        the operator must be a human in a private chat with the bot, where
+        the chat id and the sender id are the same number.
+        """
+
+        operator = self._operator_recipients()
+        if not operator:
+            return "운영자 채팅이 설정되지 않음"
+        if chat_id != operator[0]:
+            return "운영자가 아닌 채팅"
+        if chat_type != "private":
+            return "운영자 채팅이지만 1:1 채팅이 아님"
+        sender = message.get("from")
+        if not isinstance(sender, Mapping):
+            return "보낸 사람 정보 없음"
+        if str(sender.get("id")) != chat_id:
+            return "보낸 사람 ID가 운영자와 다름"
+        if sender.get("is_bot") is not False:
+            return "봇 계정"
+        return None
+
+    def _is_operator_message(
+        self, message: Mapping[str, Any], chat_id: str, chat_type: str
+    ) -> bool:
+        return self._operator_refusal_reason(message, chat_id, chat_type) is None
+
+    def _report_refused_operator_command(
+        self,
+        message: Mapping[str, Any],
+        chat: Mapping[str, Any],
+        chat_id: str,
+        chat_type: str,
+        command: str,
+        reason: str,
+    ) -> None:
+        """Tell the operator someone tried an operator-only command.
+
+        Only the command name goes out, never its arguments: a /reply or
+        /notice body is whatever the stranger typed.  Every name and the
+        command are made untappable, because Telegram turns any "/word" in
+        a message into a button that would run as the operator.
+        """
+
+        sender = message.get("from")
+        sender_id = (
+            str(sender.get("id") or "") if isinstance(sender, Mapping) else ""
+        )
+        self.logger.warning(
+            "운영자 명령 거절: %s (%s) chat_id=%s, 유형=%s, 보낸 사람=%s",
+            command,
+            reason,
+            chat_id,
+            chat_type or "미상",
+            sender_id or "-",
+        )
+        operator = self._operator_recipients()
+        # An attempt inside the operator chat itself is already in front of
+        # the operator.  Posting the alert there would also show it to the
+        # very group member who tried, revealing that these commands exist.
+        if not operator or chat_id in operator:
+            return
+
+        now = self.config.local_now()
+        window = dt.timedelta(hours=1)
+        if len(self._refused_reported_at) > REFUSED_COMMAND_TRACKED_CHATS:
+            self._refused_reported_at = {
+                key: kept
+                for key, times in self._refused_reported_at.items()
+                if (kept := [seen for seen in times if now - seen < window])
+            }
+        recent = [
+            seen
+            for seen in self._refused_reported_at.get(chat_id, ())
+            if now - seen < window
+        ]
+        if len(recent) >= REFUSED_COMMAND_ALERT_MAX_PER_HOUR:
+            self._refused_reported_at[chat_id] = recent
+            return
+        self._refused_reported_at[chat_id] = [*recent, now]
+
+        def plain(value: Any, limit: int = 60) -> str:
+            text = " ".join(str(value or "").split())[:limit]
+            # A fullwidth slash reads the same but is never a command link.
+            return text.replace("/", "／")
+
+        chat_label = plain(
+            chat.get("title") or chat.get("username") or chat.get("first_name")
+        )
+        chat_kind = {
+            "private": "1:1",
+            "group": "그룹",
+            "supergroup": "그룹",
+            "channel": "채널",
+        }.get(chat_type, chat_type or "미상")
+        lines = [
+            "🚫 운영자 명령 거절",
+            f"명령: {plain(command.lstrip('/'), 40)}",
+            "채팅: " + " · ".join(
+                part for part in (chat_id, chat_label, chat_kind) if part
+            ),
+        ]
+        if sender_id and sender_id != chat_id:
+            sender_label = plain(
+                sender.get("username") or sender.get("first_name")
+            )
+            lines.append(
+                "보낸 사람: " + " · ".join(
+                    part for part in (sender_id, sender_label) if part
+                )
+            )
+        lines.append(f"사유: {reason}")
+        lines.append("상대에게는 일반 안내 문구만 보냈습니다.")
+        self._broadcast_message(
+            "\n".join(lines), category=ALERT_SYSTEM, recipients=operator
+        )
 
     def _broadcast_message(
         self,
@@ -5359,26 +5624,22 @@ class Watcher(MovieWatcherMixin):
                     chat_id, command, argument
                 )
                 state_changed = state_changed or min_seats_changed
-            elif command == ADMIN_USER_STATUS_COMMAND:
-                sender = message.get("from")
-                # Do not expose one subscriber's settings to a group, even if
-                # that group is configured as the operator destination.
-                if (
-                    chat_type == "private"
-                    and chat_id == str(self.config.telegram_chat_id)
-                    and isinstance(sender, Mapping)
-                    and str(sender.get("id")) == chat_id
-                    and sender.get("is_bot") is False
-                ):
-                    reply = self._handle_user_status_command(body)
-                else:
-                    reply = "사용 가능한 명령어를 보려면 /help를 보내주세요."
-            elif command in ADMIN_COMMANDS and chat_id == str(
-                self.config.telegram_chat_id
+            elif command in ADMIN_COMMANDS and (
+                refusal := self._operator_refusal_reason(
+                    message, chat_id, chat_type
+                )
             ):
-                # Anyone else falls through to the unknown-command reply, so
-                # these are not advertised to subscribers at all.
-                if command == ADMIN_STATS_COMMAND:
+                # Anyone else, including other members of an operator group,
+                # gets the same reply as an unknown command, so these are not
+                # advertised at all.  The operator hears about the attempt.
+                self._report_refused_operator_command(
+                    message, chat, chat_id, chat_type, command, refusal
+                )
+                reply = "사용 가능한 명령어를 보려면 /help를 보내주세요."
+            elif command in ADMIN_COMMANDS:
+                if command == ADMIN_USER_STATUS_COMMAND:
+                    reply = self._handle_user_status_command(body)
+                elif command == ADMIN_STATS_COMMAND:
                     reply = self._subscriber_stats_message()
                 elif command == ADMIN_STATS_SUMMARY_COMMAND:
                     reply = self._subscriber_stats_message(
@@ -5813,6 +6074,7 @@ class Watcher(MovieWatcherMixin):
     def _run_due_seat_checks(
         self, dates: Sequence[dt.date], errors: Mapping[dt.date, str],
         tally: "_CycleTally", *, deadline: float,
+        retained_range: tuple[dt.date, dt.date] | None = None,
     ) -> int:
         """Use time left before the next schedule scan, retaining unfinished jobs.
 
@@ -5822,14 +6084,21 @@ class Watcher(MovieWatcherMixin):
         """
         requested = {day.isoformat() for day in dates}
         failed = {day.isoformat() for day in errors}
+        retained = tuple(day.isoformat() for day in retained_range) if retained_range else ()
+
+        def expired(day: str, key: str) -> bool:
+            if day in requested:
+                return day not in failed and key not in self._seat_fresh
+            return not retained or not retained[0] <= day <= retained[1]
+
         for key in list(self._seat_next_due):
             day = key.split(":")[2]
             if key in tally.no_seat_audience and self._seat_next_due[key] > time.monotonic():
                 continue  # A quick opt-out/opt-in must not reset the minimum request interval.
-            if day not in requested or (day not in failed and key not in self._seat_fresh):
+            if expired(day, key):
                 self._seat_next_due.pop(key, None)
         for key, session in list(self._seat_pending.items()):
-            if session.date not in requested or (session.date not in failed and key not in self._seat_fresh):
+            if expired(session.date, key):
                 self._seat_pending.pop(key, None)
 
         processed = 0
@@ -5899,6 +6168,10 @@ class Watcher(MovieWatcherMixin):
         offset = (show_date - today).days
         if offset < 0:
             return False
+        if self.config.seat_poll_interval_seconds and self.config.opening_targets():
+            # A fresh known showing with seat subscribers, when its queued turn is due.
+            # A distant showing can gain a sweet seat without changing the overall total.
+            return True
         if offset < self.config.seat_recheck_always_days:
             return True
         if offset < self.config.seat_recheck_rotate_days:
@@ -6400,10 +6673,12 @@ class Watcher(MovieWatcherMixin):
             else self.state.pending_deliveries()
         )
         today = self.config.local_today()
+        monthly = self.config.scan_mode == SCAN_MODE_MONTHLY
         plan = self._plan_scan(today)
         if self.config.multi_movie_enabled and not self.state.movie_catalog_ready():
-            plan = ScanPlan(dates=tuple(self.config.target_dates(
-                today=today, frontier=self.state.frontier_date)), full_scan=True)
+            window = self.config.target_dates(today=today, frontier=self.state.frontier_date)
+            plan = ScanPlan(dates=plan.priority_dates + tuple(d for d in window if d not in plan.priority_dates),
+                            full_scan=True, priority_dates=plan.priority_dates, movie_targets=plan.movie_targets)
         dates = list(plan.dates)
         tally = _CycleTally()
         pruned_records = 0 if self.dry_run else self.state.prune_expired(today)
@@ -6435,6 +6710,7 @@ class Watcher(MovieWatcherMixin):
             "조회 시작: %s 모드, %d일 (%s~%s), 예매 열린 마지막 날 %s",
             (f"오픈일+{self.config.cursor_probe_days}일 제한"
              if self.config.scan_mode == SCAN_MODE_FRONTIER
+             else "한 달 순환" if monthly
              else "전체" if plan.full_scan else "커서"),
             len(dates),
             min(dates).isoformat() if dates else "-",
@@ -6463,14 +6739,42 @@ class Watcher(MovieWatcherMixin):
         else:
             self._scan_and_alert(dates, errors, tally)
 
+        if monthly:
+            start, end = self.config.target_range(today=today)
+            # The throttle guard always skips a suffix. Never advance over a
+            # date that wasn't attempted; otherwise restarts can lose coverage.
+            attempted = set(dates[:len(dates) - tally.schedule_skipped_dates])
+            for group, rotation in (("priority", plan.priority_rotation), ("seats", plan.seat_rotation),
+                                    ("sweep", plan.monthly_rotation)):
+                last = None
+                for day in rotation:
+                    if day not in attempted:
+                        break  # Chronological request order may differ from circular cursor order.
+                    last = day
+                if last is not None and not self.dry_run:
+                    self.state.set_monthly_last_date(last, priority=group == "priority", seats=group == "seats")
+                    tally.dirty = True
+            self._flush_state(tally)
+            if plan.movie_targets:
+                self.logger.info("영화별 미오픈 날짜 우선: %s | 열린 IMAX 회차용 추가 일정 조회 성공: %s",
+                                 ", ".join(f"{n} {d}부터" for n, d in plan.movie_targets),
+                                 ", ".join(str(d) for d in plan.seat_rotation if d in attempted and d not in errors) or "-")
+            if plan.priority_dates:
+                self.logger.info("신규 오픈 우선 조회 성공 (요청 순서): %s",
+                                 ", ".join(str(d) for d in plan.priority_dates if d in attempted and d not in errors) or "-")
+            self.logger.info("한 달 감시 범위: %s~%s | 이번 주기 일반 순환 조회 성공: %s",
+                             start, end, ", ".join(d.isoformat() for d in plan.monthly_rotation
+                                                   if d in attempted and d not in errors) or "-")
+
         if self.config.seat_poll_interval_seconds and not self.config.open_only_mode:
             self.logger.info(
                 "신규 일정 확인 완료: %.1f초, 신규 %d개, 이전 주기 이월 좌석 작업 %d개",
                 time.monotonic() - cycle_started, tally.new_sessions, len(self._seat_pending),
             )
             processed = self._run_due_seat_checks(
-                dates, errors, tally,
+                dates[:len(dates) - tally.schedule_skipped_dates] if monthly else dates, errors, tally,
                 deadline=cycle_started + self.config.poll_interval_seconds,
+                retained_range=(start, end) if monthly else None,
             )
             self.logger.info(
                 "잔여좌석 확인: %d회차 처리, %d회차 다음 주기로 이월 (회차별 최소 %d초 간격)",

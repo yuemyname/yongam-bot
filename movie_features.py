@@ -58,6 +58,64 @@ class MovieStateMixin:
             self.data.setdefault("movie_catalog_initialized", False)
             self.default_movie_label = movie_label
 
+    def configure_opening_watch(self, config):
+        """Seed from past, site-scoped showing records, never from a movie's mere catalog presence."""
+        self._opening_watch = None
+        if not (config.multi_movie_enabled and config.scan_mode == "monthly"
+                and config.monthly_priority_date and config.monthly_pin_movie_no and config.monthly_follow_movies):
+            return
+        pin = config.monthly_priority_date.isoformat()
+        trigger = config.monthly_pin_movie_no
+        key = f"{config.site_no}:{trigger}:{pin}"
+        with self._lock:
+            record = self.data.setdefault("opening_watches", {}).setdefault(key, {"opened": False, "latest": {}})
+            record.setdefault("days", {})
+            self._opening_watch = (record, pin, trigger, set(config.monthly_follow_movies) | {trigger})
+            for saved in self.data["notified"]:
+                parts = saved.split(":", 3)
+                if len(parts) == 4 and parts[0] == config.site_no:
+                    self.note_open_showing(parts[1], parts[2])
+
+    def note_open_showing(self, number, day):
+        """Latch the exact opening and keep per-film high-water marks after a sold-out/removed listing."""
+        watch = getattr(self, "_opening_watch", None)
+        if not watch or number not in watch[3]:
+            return False
+        try:
+            day = dt.date.fromisoformat(day).isoformat()
+        except (ValueError, TypeError):
+            return False
+        record, pin, trigger, _ = watch
+        with self._lock:
+            record["days"].setdefault(number, {})[day] = True
+            latest = record["latest"]
+            latest[number] = max(day, latest.get(number, day))
+            if not record["opened"] and (number, day) == (trigger, pin):
+                record["opened"] = True
+                return True
+        return False
+
+    def observed_movie_dates(self):
+        with self._lock:
+            watch = getattr(self, "_opening_watch", None)
+            if not watch:
+                return {}
+            return {n: set(days) for n, days in watch[0]["days"].items()}
+
+    def cached_show_times(self, day):
+        """Only the last successful Yongsan IMAX schedule supplies seat candidates."""
+        with self._lock:
+            rows = self.data.get("movie_sessions", {}).get(day, {}).get("sessions", ())
+            return [(r["movie_no"], r["start_time"]) for r in rows
+                    if r.get("date") == day and r.get("movie_no") and r.get("start_time")]
+
+    def opening_progress(self):
+        with self._lock:
+            watch = getattr(self, "_opening_watch", None)
+            if not watch:
+                return False, {}
+            return watch[0]["opened"], {n: dt.date.fromisoformat(d) for n, d in watch[0]["latest"].items()}
+
     def language(self, chat_id):
         with self._lock:
             return "en" if self.data.get("languages", {}).get(str(chat_id)) == "en" else "ko"
@@ -142,6 +200,9 @@ class MovieWatcherMixin:
                 number = session.movie_no
                 if not number:
                     continue
+                if session.date == show_date.isoformat() and self.state.note_open_showing(number, session.date):
+                    self.logger.info("지정 상영일 오픈 확인: %s (%s) %s. 다른 미오픈 날짜는 우선 감시 유지.",
+                                     session.movie_label, number, session.date)
                 fresh = number not in catalog
                 record = catalog.setdefault(number, {"first_seen": now})
                 record.update(title=session.movie_label, last_seen=now)
@@ -492,17 +553,6 @@ def public_guide(lang, config):
     if notes := _public_service_notes(lang, config):
         parts.append(notes)
 
-    cadence = choose(lang,
-        f"신규 일정 확인: 약 {config.poll_interval_seconds}초 간격.",
-        f"Schedule checks: about every {config.poll_interval_seconds}s.")
-    if config.seat_poll_interval_seconds and not config.open_only_mode:
-        cadence += choose(lang,
-            f" 잔여좌석 확인: 회차별 최소 {config.seat_poll_interval_seconds}초 간격. 신규 일정이 우선이며 남은 좌석 작업은 다음 주기로 이월됩니다.",
-            f" Seat checks: at least {config.seat_poll_interval_seconds}s apart per showing. Schedules take priority; unfinished seat work carries forward.")
-    parts.append(choose(lang,
-        f"🔎 조회 범위와 주기\n{config.scan_range_label()} (한국시간 기준).\n{cadence}\n조회 범위 밖의 회차는 감지하지 못할 수 있습니다.",
-        f"🔎 Coverage and timing\n{config.scan_range_label('en')} (Korea time).\n{cadence}\nShowings outside this range may not be detected."))
-
     movies = choose(lang,
         "2. /start 답장의 버튼에서 영화를 선택합니다. 최초 구독 시 자동 선택되는 영화는 없으며, 선택 전에는 영화별 오픈·좌석 알림을 받지 않습니다.\n/movies — 영화 선택 다시 열기. ✅는 선택됨이며 여러 편을 고를 수 있고, 다시 누르면 해제됩니다. 기존 구독자의 선택은 유지합니다.\n새 영화 발견 안내가 와도 자동 선택되지는 않습니다. 선택하면 최근 조회한 예정 회차 → /status 와 같은 현재 설정 순서로 안내합니다. 신규 구독자의 첫 선택에는 짧은 봇 소개도 한 번 보냅니다. 실시간 좌석을 보장하지 않습니다.",
         "2. Choose films using the buttons in the /start reply. New subscribers start with no selected movies and receive no film-specific opening/seat alerts until choosing one.\n/movies — Reopen selection. ✅ means selected; tap again to remove. Multiple films are allowed. Existing choices are preserved.\nNew-film announcements do not automatically select the film. Selecting one shows cached upcoming showings, then the same settings as /status. New subscribers also receive a short introduction once. Live availability is not guaranteed.") if config.multi_movie_enabled else choose(lang,
@@ -532,12 +582,12 @@ def public_guide(lang, config):
         f"/date {date_start} — 입력한 날짜 포함 이후\n/date {date_start} {date_end} — 양 끝 날짜 포함\n"
         "날짜는 하이픈 없이 YYYYMMDD로 입력합니다. 기간이 지나도 자동 해제되지 않습니다. 날짜 제한 해제: /date_all\n"
         "/time 18:00 23:59 — 저녁 상영\n/time 22:00 02:00 — 자정을 넘는 심야 상영\n"
-        "한국시간 상영 시작시각 기준, 양 끝 포함. 시간 제한 해제: /time_all\n날짜·시간은 잔여좌석에만 적용하며 조회 범위를 늘리지는 않습니다.",
+        "한국시간 상영 시작시각 기준, 양 끝 포함. 시간 제한 해제: /time_all\n날짜·시간 필터는 잔여좌석 알림에만 적용합니다.",
         "📅 Day, date and time filters\n/day_all every day · /day_weekend Sat/Sun showings. This is the film's show day, not the day you receive the alert; it applies to both alert types. Check with /day.\n"
         f"/date {date_start} — from this date, inclusive\n/date {date_start} {date_end} — inclusive range\n"
         "Enter YYYYMMDD without hyphens. Expired filters stay active; clear with /date_all.\n"
         "/time 18:00 23:59 — evening\n/time 22:00 02:00 — overnight\n"
-        "Korea-time show starts, both endpoints included. Clear with /time_all. Date/time filters affect seats only and do not extend the scan range."))
+        "Korea-time show starts, both endpoints included. Clear with /time_all. Date/time filters apply to seat alerts only."))
 
     policy = choose(lang,
         "현재 모든 구독자에게 명당만 알립니다. 위치 미확인 좌석은 제외합니다.\n/seat_all — 현재 명당 전용이므로 전체 좌석 전환은 불가합니다.",

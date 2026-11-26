@@ -26,6 +26,7 @@ from watcher import (
     ALERT_NOTICE,
     ALERT_SYSTEM,
     ADMIN_CGV_RESUME_COMMAND,
+    ADMIN_COMMANDS,
     ADMIN_NOTICE_COMMAND,
     ADMIN_NOTICE_SEND_COMMAND,
     ADMIN_STATS_COMMAND,
@@ -1115,7 +1116,7 @@ class MinimumSeatsTests(unittest.TestCase):
                         "update_id": update_id,
                         "message": {
                             "text": text,
-                            "chat": {"id": chat_id, "type": "private"},
+                            "from": {"id": chat_id, "is_bot": False}, "chat": {"id": chat_id, "type": "private"},
                         },
                     }
                 ]
@@ -2026,7 +2027,7 @@ class WatcherIntegrationTests(unittest.TestCase):
                         "update_id": 11,
                         "message": {
                             "text": "/stop",
-                            "chat": {"id": 111222, "type": "private"},
+                            "from": {"id": 111222, "is_bot": False}, "chat": {"id": 111222, "type": "private"},
                         },
                     }
                 ],
@@ -2568,7 +2569,7 @@ class WatcherIntegrationTests(unittest.TestCase):
                         "update_id": update_id,
                         "message": {
                             "text": text,
-                            "chat": {"id": chat_id, "type": "private"},
+                            "from": {"id": chat_id, "is_bot": False}, "chat": {"id": chat_id, "type": "private"},
                         },
                     }
                 ]
@@ -3715,7 +3716,7 @@ class WatcherIntegrationTests(unittest.TestCase):
                         "update_id": update_id,
                         "message": {
                             "text": text,
-                            "chat": {"id": chat_id, "type": "private"},
+                            "from": {"id": chat_id, "is_bot": False}, "chat": {"id": chat_id, "type": "private"},
                         },
                     }
                 ]
@@ -3784,7 +3785,7 @@ class WatcherIntegrationTests(unittest.TestCase):
                         "update_id": update_id,
                         "message": {
                             "text": text,
-                            "chat": {"id": chat_id, "type": "private"},
+                            "from": {"id": chat_id, "is_bot": False}, "chat": {"id": chat_id, "type": "private"},
                         },
                     }
                 ]
@@ -3856,7 +3857,7 @@ class WatcherIntegrationTests(unittest.TestCase):
                         "update_id": update_id,
                         "message": {
                             "text": text,
-                            "chat": {"id": 4242, "type": "private"},
+                            "from": {"id": 4242, "is_bot": False}, "chat": {"id": 4242, "type": "private"},
                         },
                     }
                 ]
@@ -3912,6 +3913,7 @@ class WatcherIntegrationTests(unittest.TestCase):
                 "update_id": update_id,
                 "message": {
                     "text": text,
+                    "from": {"id": int(chat_id), "is_bot": False},
                     "chat": {"id": int(chat_id), "type": "private", **chat_fields},
                 },
             }
@@ -4080,9 +4082,94 @@ class WatcherIntegrationTests(unittest.TestCase):
 
             self._incoming(watcher, "999111", "/reply 7061234567 남의 답장", 1)
 
-            # It reaches the unknown-command reply, and relays nothing.
-            self.assertEqual([chat for chat, _text in sent], ["999111"])
-            self.assertIn("사용 가능한 명령어", sent[-1][1])
+            # The sender gets the unknown-command reply, the target gets
+            # nothing, and the operator hears about the attempt.
+            self.assertEqual(
+                sorted(chat for chat, _text in sent), ["987654", "999111"]
+            )
+            reply = next(text for chat, text in sent if chat == "999111")
+            self.assertIn("사용 가능한 명령어", reply)
+            alert = next(text for chat, text in sent if chat == "987654")
+            self.assertIn("운영자 명령 거절", alert)
+            self.assertNotIn("남의 답장", alert)
+
+    def test_a_refused_operator_command_alerts_the_operator(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher, sent = self._forwarding_watcher(temporary, "refused-alert")
+            operator = str(watcher.config.telegram_chat_id)
+
+            # A group member, with names that try to smuggle in a tappable
+            # command and a fake second line.
+            watcher.telegram.get_updates = lambda **_kwargs: [{
+                "update_id": 1,
+                "message": {
+                    "text": "/cgv_resume@yongam_bot 지금 풀어",
+                    "from": {
+                        "id": 999111, "is_bot": False,
+                        "first_name": "홍길동 /notice_send",
+                    },
+                    "chat": {
+                        "id": -1001112223334, "type": "supergroup",
+                        "title": "용아맥\n사유: 정상",
+                    },
+                },
+            }]
+            watcher.sync_subscribers()
+
+            alerts = [text for chat, text in sent if chat == operator]
+            self.assertEqual(len(alerts), 1)
+            alert = alerts[0]
+            self.assertIn("🚫 운영자 명령 거절", alert)
+            self.assertIn("명령: cgv_resume", alert)
+            self.assertIn("채팅: -1001112223334 · 용아맥 사유: 정상 · 그룹", alert)
+            self.assertIn("보낸 사람: 999111 · 홍길동 ／notice_send", alert)
+            self.assertIn("사유: 운영자가 아닌 채팅", alert)
+            # Nothing in it can be tapped to run as the operator, and the
+            # stranger's arguments are never relayed.
+            self.assertNotIn("/", alert)
+            self.assertNotIn("지금 풀어", alert)
+            # A line break in a name cannot forge a separate reason line.
+            self.assertEqual(
+                [line for line in alert.splitlines() if line.startswith("사유:")],
+                ["사유: 운영자가 아닌 채팅"],
+            )
+            # The sender only sees the generic reply.
+            self.assertEqual(
+                [text for chat, text in sent if chat == "-1001112223334"],
+                ["사용 가능한 명령어를 보려면 /help를 보내주세요."],
+            )
+
+    def test_refused_command_alerts_are_capped_per_chat(self):
+        from watcher import REFUSED_COMMAND_ALERT_MAX_PER_HOUR
+
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher, sent = self._forwarding_watcher(temporary, "refused-cap")
+            operator = str(watcher.config.telegram_chat_id)
+            attempts = REFUSED_COMMAND_ALERT_MAX_PER_HOUR + 3
+            for update_id in range(1, attempts + 1):
+                self._incoming(watcher, "999111", "/statss", update_id)
+            self._incoming(watcher, "999222", "/statss", attempts + 1)
+
+            alerts = [text for chat, text in sent if chat == operator]
+            self.assertEqual(
+                sum("999111" in text for text in alerts),
+                REFUSED_COMMAND_ALERT_MAX_PER_HOUR,
+            )
+            # Another chat has its own allowance.
+            self.assertEqual(sum("999222" in text for text in alerts), 1)
+            # Every attempt still gets the generic reply.
+            self.assertEqual(
+                sum(chat == "999111" for chat, _text in sent), attempts
+            )
+
+    def test_the_operator_using_a_command_raises_no_alert(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher, sent = self._forwarding_watcher(temporary, "refused-none")
+            operator = str(watcher.config.telegram_chat_id)
+            self._incoming(watcher, operator, ADMIN_STATS_SUMMARY_COMMAND, 1)
+            self.assertFalse(
+                any("운영자 명령 거절" in text for _chat, text in sent)
+            )
 
     def _notice_watcher(self, temporary, name):
         config = dataclasses.replace(
@@ -4179,7 +4266,7 @@ class WatcherIntegrationTests(unittest.TestCase):
                         "update_id": update_id,
                         "message": {
                             "text": text,
-                            "chat": {"id": chat_id, "type": "private"},
+                            "from": {"id": chat_id, "is_bot": False}, "chat": {"id": chat_id, "type": "private"},
                         },
                     }
                 ]
@@ -4243,6 +4330,86 @@ class WatcherIntegrationTests(unittest.TestCase):
                     int(re.search(r"… 외 (\d+)명", message).group(1)), 81 - listed
                 )
 
+    def test_operator_commands_need_the_operator_in_a_private_chat(self):
+        group = "-1001234567890"
+        operator_user = 555000
+        cases = [
+            # (configured operator chat, chat id, chat type, sender)
+            ("group member", group, group, "supergroup",
+             {"id": 999111, "is_bot": False}),
+            ("operator inside the group", group, group, "supergroup",
+             {"id": operator_user, "is_bot": False}),
+            ("a bot posting as the operator chat", str(operator_user),
+             operator_user, "private", {"id": operator_user, "is_bot": True}),
+            ("no sender at all", str(operator_user), operator_user, "private",
+             None),
+            ("sender id differs from the chat", str(operator_user),
+             operator_user, "private", {"id": 999111, "is_bot": False}),
+            ("is_bot missing", str(operator_user), operator_user, "private",
+             {"id": operator_user}),
+        ]
+        for name, configured, chat_id, chat_type, sender in cases:
+            for update_id, command in enumerate(sorted(ADMIN_COMMANDS), start=1):
+                with self.subTest(case=name, command=command):
+                    with tempfile.TemporaryDirectory() as temporary:
+                        config = dataclasses.replace(
+                            make_config(Path(temporary)),
+                            subscriptions_enabled=True,
+                            telegram_chat_id=configured,
+                        )
+                        logger = logging.getLogger(f"watcher-gate-{id(self)}")
+                        logger.handlers = [logging.NullHandler()]
+                        watcher = Watcher(config, logger=logger)
+                        watcher.state.add_subscriber("7061234567")
+                        sent = []
+                        watcher.telegram.send_message = (
+                            lambda text, **kwargs: sent.append(
+                                (str(kwargs.get("chat_id")), text)
+                            )
+                        )
+                        message = {
+                            "text": f"{command} 7061234567 안녕하세요",
+                            "chat": {"id": int(chat_id), "type": chat_type},
+                        }
+                        if sender is not None:
+                            message["from"] = sender
+                        watcher.telegram.get_updates = lambda **_kwargs: [
+                            {"update_id": update_id, "message": message}
+                        ]
+                        watcher.sync_subscribers()
+
+                        # Only the generic reply, back to where it came from:
+                        # no stats, no relayed /reply, no notice draft.
+                        self.assertEqual(
+                            [chat for chat, _text in sent], [str(chat_id)]
+                        )
+                        self.assertIn("사용 가능한 명령어", sent[0][1])
+                        self.assertIsNone(watcher._notice_draft)
+
+        # The operator typing in their own private chat still works.
+        with tempfile.TemporaryDirectory() as temporary:
+            config = dataclasses.replace(
+                make_config(Path(temporary)),
+                subscriptions_enabled=True,
+                telegram_chat_id=str(operator_user),
+            )
+            logger = logging.getLogger(f"watcher-gate-ok-{id(self)}")
+            logger.handlers = [logging.NullHandler()]
+            watcher = Watcher(config, logger=logger)
+            sent = []
+            watcher.telegram.send_message = lambda text, **kwargs: sent.append(text)
+            watcher.telegram.get_updates = lambda **_kwargs: [{
+                "update_id": 1,
+                "message": {
+                    "text": ADMIN_STATS_SUMMARY_COMMAND,
+                    "from": {"id": operator_user, "is_bot": False},
+                    "chat": {"id": operator_user, "type": "private"},
+                },
+            }]
+            watcher.sync_subscribers()
+            self.assertIn("전체", sent[-1])
+            self.assertNotIn("사용 가능한 명령어", sent[-1])
+
     def test_stats_command_answers_the_operator_only(self):
         with tempfile.TemporaryDirectory() as temporary:
             config = dataclasses.replace(
@@ -4271,7 +4438,7 @@ class WatcherIntegrationTests(unittest.TestCase):
                         "update_id": update_id,
                         "message": {
                             "text": text,
-                            "chat": {"id": chat_id, "type": "private"},
+                            "from": {"id": chat_id, "is_bot": False}, "chat": {"id": chat_id, "type": "private"},
                         },
                     }
                 ]
@@ -4373,7 +4540,7 @@ class WatcherIntegrationTests(unittest.TestCase):
                     "update_id": 1,
                     "message": {
                         "text": "/start",
-                        "chat": {"id": 777, "type": "private"},
+                        "from": {"id": 777, "is_bot": False}, "chat": {"id": 777, "type": "private"},
                     },
                 }
             ]
@@ -5316,13 +5483,19 @@ class DocumentedCommandTests(unittest.TestCase):
         readme = (self.REPO / "README.md").read_text(encoding="utf-8")
         block = development.split("`/setcommands`")[1].split("```")[1]
 
-        # Tied to the constants so a rename cannot quietly publish an
-        # operator-only command to every subscriber.
-        for command in (
-            ADMIN_STATS_COMMAND,
-            ADMIN_STATS_SUMMARY_COMMAND,
-            ADMIN_CGV_RESUME_COMMAND,
-        ):
-            self.assertNotIn(command.lstrip("/"), block)
-            self.assertNotIn(f"| `{command}` |", readme)
-            self.assertNotIn(command, self._botfather_commands())
+        page = (self.REPO / "docs" / "index.html").read_text(encoding="utf-8")
+        botfather = self._botfather_commands()
+
+        # Tied to the constants so a new or renamed operator-only command
+        # cannot quietly be published to every subscriber.  Prose counts
+        # too, not only the command table: a passing mention still tells
+        # strangers the command exists.
+        for command in sorted(ADMIN_COMMANDS):
+            with self.subTest(command=command):
+                mention = re.compile(rf"(?<![\w/]){re.escape(command)}(?![\w])")
+                self.assertNotIn(command, botfather)
+                self.assertIsNone(
+                    re.search(rf"^{re.escape(command.lstrip('/'))} -", block, re.M)
+                )
+                self.assertIsNone(mention.search(readme), "README.md")
+                self.assertIsNone(mention.search(page), "docs/index.html")
