@@ -2892,9 +2892,13 @@ class StateStore(MovieStateMixin):
             catalog = {} if self.all_imax_movies else self.movie_catalog()
             movie_counts = {number: 0 for number in catalog}
             no_movie_selected = 0
+            scope_counts = {"all": 0, "none": 0, "default": 0}
             for chat_id, record in self.data["subscribers"].items():
                 if not self.all_imax_movies:
                     selected = set(self.selected_movies(chat_id))
+                    scope = self.movie_scope(chat_id)
+                    if scope in scope_counts:
+                        scope_counts[scope] += 1
                     if not selected:
                         no_movie_selected += 1
                     for number in selected:
@@ -2924,6 +2928,7 @@ class StateStore(MovieStateMixin):
                     key=lambda movie: (-movie["count"], movie["title"], movie["movie_no"]),
                 ),
                 "no_movie_selected": no_movie_selected,
+                "movie_scopes": scope_counts,
             }
 
     def subscriber_ids_for(
@@ -2998,9 +3003,11 @@ class StateStore(MovieStateMixin):
     def wants_show_alert(self, chat_id, category, movie_no, show_date, *, explicit_movie_only=False,
                          doomsday_debut=False):
         bypass_movie = doomsday_debut and category == ALERT_OPEN and movie_no == DOOMSDAY_MOVIE_NO
+        scope = self.movie_scope(chat_id)
         return (self.is_subscribed(chat_id)
                 and category in ALERT_MODES[self.alert_mode(chat_id)]
-                and (bypass_movie or (self.wants_movie(chat_id, movie_no)
+                and scope != "none"
+                and (bypass_movie or scope == "all" or (self.wants_movie(chat_id, movie_no)
                      and (not explicit_movie_only or movie_no in self.selected_movies(chat_id))))
                 and self.wants_show_date(chat_id, show_date))
 
@@ -5151,8 +5158,11 @@ class Watcher(MovieWatcherMixin):
             title = " ".join(str(movie["title"]).split())
             lines.append(f"• {title} ({movie['movie_no']}) — {movie['count']}명")
         if not self.config.all_imax_movies:
-            label = "전체 영화 (선택 제한 없음)" if self.config.optional_movie_picker else "선택한 영화 없음"
-            lines.append(f"• {label} — {stats['no_movie_selected']}명")
+            if self.config.optional_movie_picker:
+                for key, label in (("default", "기본 · 용산 IMAX 모든 영화"), ("all", "전체 영화"), ("none", "수신 안 함")):
+                    lines.append(f"• {label} — {stats['movie_scopes'][key]}명")
+            else:
+                lines.append(f"• 선택한 영화 없음 — {stats['no_movie_selected']}명")
             lines.append("※ 복수 선택은 영화마다 집계되어 합계가 전체 구독자 수보다 클 수 있습니다.")
         lines.append("※ 그룹·채널은 구성원 수가 아닌 구독 채팅 1개로 집계합니다.")
 
@@ -7536,9 +7546,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     if config.all_imax_movies:
         logger.info("전체 영화 알림: 영화 선택 없이 IMAX 신규 회차·취소표, 알림 종류와 필터는 유지")
     elif config.optional_movie_picker:
-        logger.info("영화 선택: /movies 활성화, 미선택 시 전체 영화 · 선택 시 해당 영화만 발송. 극장 일정 조회 순서는 유지")
+        logger.info("영화 선택: /movies 전체 영화·개별 선택·수신 안 함 활성, 기본값은 전체 IMAX. 극장 일정 조회 순서는 유지")
         if config.doomsday_regular:
-            logger.info("둠스데이 최초 오픈 알림: %s (영화 선택 무관 1회). 이후 일반관은 선택자만, 채널 게시 %s",
+            logger.info("둠스데이 최초 오픈 알림: %s (수신 안 함 제외 1회). 이후 일반관은 전체 영화 또는 둠스데이 선택자, 채널 게시 %s",
                         "이미 처리" if watcher.state.data["yongsan_doomsday_debut_handled"] else "대기",
                         "활성" if config.opening_channel_id else "비활성")
     elif config.multi_movie_enabled:

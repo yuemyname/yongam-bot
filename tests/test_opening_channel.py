@@ -156,6 +156,35 @@ class OpeningChannelTests(unittest.TestCase):
         self.assertTrue(self.s.data["yongsan_doomsday_debut_handled"])
         self.assertEqual([r["chat_id"] for _,r in self.s.pending_deliveries()], [self.channel])
 
+    def test_scope_mute_cancels_debut_even_if_unmuted_before_send_and_all_follows_later_standard(self):
+        standard = next(s for s in self.doomsday_rooms() if s.regular_room)
+        for chat in ("11","12","13","14"):
+            self.s.add_subscriber(chat, initial_movies=[], initial_alert_mode="open")
+        for chat, scope in (("11","all"), ("12","none"), ("14","all")):
+            self.s.set_movie_scope(chat, scope)
+        self.s.set_show_day_selection("14","weekend")
+        self.alert(standard)
+        def queued():
+            return {r["chat_id"] for _,r in self.s.pending_deliveries() if r["category"] in {"open",ALERT_CHANNEL_OPEN}}
+        self.assertEqual(queued(), {self.channel,self.cfg.telegram_chat_id,"11","13"})
+        self.s.queue_pending_delivery("11","status reply","reply")
+        self.s.set_movie_scope("11","none")
+        self.assertTrue(any(r["category"]=="reply" for _,r in self.s.pending_deliveries()))
+        self.s.set_movie_scope("11","all")
+        self.s.save()
+        self.boot()
+        self.assertEqual(queued(), {self.channel,self.cfg.telegram_chat_id,"13"})
+        while self.s.pending_deliveries():
+            self.step()
+        self.alert(dataclasses.replace(standard, date="2026-12-17"))
+        self.assertEqual(queued(), {self.channel,"11"})
+        self.assertEqual(self.s.subscriber_breakdown()["movie_scopes"], {"default":2,"all":2,"none":1})
+        self.assertIn("수신 안 함 — 1명", self.w._subscriber_stats_message(include_subscribers=False))
+        self.s.set_alert_mode("11","seats")
+        self.step()
+        self.step()
+        self.assertFalse(self.s.pending_deliveries())
+
     def test_debut_with_no_channel_works_on_imax_and_does_not_require_any_follower(self):
         self.cfg = dataclasses.replace(self.cfg, opening_channel_id="")
         self.boot()
