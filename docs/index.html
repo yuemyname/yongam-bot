@@ -132,17 +132,17 @@
 <div class="wrap">
 
 <h1>용아맥 예매 오픈·취소표 알림 봇</h1>
-<p class="card"><strong>영화별 알림 선택</strong><br>
-  <code>/movies</code>에서 원하는 용산 IMAX 영화를 여러 개 선택할 수 있습니다.
-  새 영화를 발견하면 한 번 안내하지만 자동으로 선택되지는 않습니다.
+<p class="card"><strong>용산 IMAX 모든 영화 알림</strong><br>
+  영화 선택 없이 모든 용산 IMAX 영화의 신규 오픈을 받습니다.
+  새 영화도 상영일과 시작시간을 확인한 즉시 신규 오픈 알림으로 안내합니다.
   실제 운영 상태는 봇의 <code>/status</code>와 <code>/desc</code>에서 확인해주세요.</p>
 <p class="lead">
   CGV 용산아이파크몰 IMAX의 <strong>예매 오픈</strong>과 <strong>취소표</strong>를
-  약 2분마다 확인해 텔레그램으로 알려드립니다. 무료이고, CGV 로그인은 필요 없습니다.
+  확인해 텔레그램으로 알려드립니다. 지정한 두 상영일은 매분, 나머지는 정상 운영 시 약 2~3분 간격으로 확인합니다. 무료이고, CGV 로그인은 필요 없습니다.
 </p>
 
 <p><a class="cta" href="https://t.me/yongambot">텔레그램에서 열기 → @yongambot</a></p>
-<p class="note"><code>/start</code>로 구독한 뒤 <code>/movies</code>에서 원하는 영화를 선택하세요. 기존 구독자의 오디세이 설정은 유지됩니다.</p>
+<p class="note"><code>/start</code>로 구독하면 바로 신규 오픈 알림을 받습니다. 취소표도 받으려면 <code>/mode_all</code>을 선택하세요.</p>
 
 <h2>매진된 회차, 계속 새로고침하고 계신가요</h2>
 <p>
@@ -181,7 +181,6 @@ A열 제외 잔여 좌석: H20~21 / J7</code></pre>
 <p>기본값 그대로 두셔도 됩니다. 줄이고 싶을 때만 아래 명령을 쓰세요.</p>
 <table>
   <tr><th>명령어</th><th>기능</th></tr>
-  <tr><td><code>/movies</code></td><td>알림 받을 영화 추가·해제 (복수 선택)</td></tr>
   <tr><td><code>/language</code></td><td>한국어 / English 선택 및 저장</td></tr>
   <tr><td><code>/mode_open</code></td><td>새 회차 오픈 알림만 받기</td></tr>
   <tr><td><code>/day_weekend</code></td><td>토·일 상영분만 받기 (상영일 기준)</td></tr>

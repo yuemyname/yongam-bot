@@ -22,7 +22,7 @@ class MovieStatsTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.config = dataclasses.replace(
             make_config(Path(temporary.name)), subscriptions_enabled=True,
-            multi_movie_enabled=True,
+            multi_movie_enabled=True, movie_selection_required=True,
         )
         self.watcher = Watcher(self.config, logger=logging.getLogger("movie-stats-tests"))
         self.watcher.telegram = Mock()

@@ -19,7 +19,7 @@ class MovieSummaryTests(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.config = dataclasses.replace(make_config(Path(temporary.name)), multi_movie_enabled=True)
+        self.config = dataclasses.replace(make_config(Path(temporary.name)), multi_movie_enabled=True, movie_selection_required=True)
         self.watcher = self.restart()
         self.chat = self.config.telegram_chat_id
         self.watcher.state.data['movie_catalog'][self.MOVIE] = {'title': '선택한 영화'}

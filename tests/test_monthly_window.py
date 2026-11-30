@@ -19,7 +19,7 @@ class MonthlyWindowTests(unittest.TestCase):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.cfg = dataclasses.replace(make_config(Path(temp.name)), dynamic_date_window=True,
-                                       scan_mode="monthly", multi_movie_enabled=True,
+                                       scan_mode="monthly", multi_movie_enabled=True, movie_selection_required=True,
                                        subscriptions_enabled=True, open_only_mode=True)
         clock = patch.object(Config, "local_now", return_value=_kst(self.today))
         clock.start()

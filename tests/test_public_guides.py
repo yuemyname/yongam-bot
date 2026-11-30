@@ -19,7 +19,7 @@ class PublicGuideTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.config = dataclasses.replace(
             make_config(Path(temporary.name)), subscriptions_enabled=True,
-            multi_movie_enabled=True, seat_alert_sweet_only=True,
+            multi_movie_enabled=True, movie_selection_required=True, seat_alert_sweet_only=True,
             poll_interval_seconds=60, seat_poll_interval_seconds=120,
             scan_mode="frontier", cursor_probe_days=5,
         )
