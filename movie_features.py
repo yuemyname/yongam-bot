@@ -11,6 +11,18 @@ import datetime as dt
 import re
 
 DOOMSDAY_MOVIE_NO = "30001943"
+YONGSAN_CHANNEL_URL = "https://t.me/cgvimax"
+
+
+def channel_guide(lang, config):
+    if config.site_no != "0013" or not config.opening_channel_id:
+        return ""
+    return choose(lang,
+        "📢 용아맥 채널\n채널에서는 영화를 따로 고를 수 없고, 용산 IMAX에서 예매가 열리는 모든 영화의 알림을 받아요. "
+        "채널에 먼저 게시하므로 개인 봇 알림보다 먼저 받아볼 수 있어요.",
+        "📢 Yongsan IMAX channel\nThe channel covers booking openings for every film at Yongsan IMAX. "
+        "You can’t filter by film there. We post to the channel first, so its alerts may reach you before the bot’s personal alerts."
+    ) + "\n" + YONGSAN_CHANNEL_URL
 
 
 def regular_opening_note(lang):
@@ -272,7 +284,7 @@ class MovieWatcherMixin:
             self.state.save()
         self._delivery_wake_event.set()
 
-    def _movie_menu(self, chat_id, page=0):
+    def _movie_menu(self, chat_id, page=0, *, include_notes=True):
         lang = self.state.language(chat_id)
         catalog = self.state.movie_catalog()
         selected = set(self.state.selected_movies(chat_id))
@@ -300,9 +312,15 @@ class MovieWatcherMixin:
             "New discoveries are announced but not selected automatically. Opening/seat alerts only cover selected movies.\nThe catalog includes previously observed movies. Select one to see cached upcoming showings."))
         if not self.state.movie_catalog_ready():
             text += choose(lang, "\n⏳ 최초 영화 목록 수집 중입니다.", "\n⏳ Building the initial catalog.")
-        if self.config.doomsday_regular:
-            text += "\n" + regular_opening_note(lang)
-        return text[:3500], {"inline_keyboard": keyboard}
+        guide = channel_guide(lang, self.config)
+        if guide:
+            keyboard.append([{"text": choose(lang, "📢 용아맥 채널 열기", "📢 Open Yongsan IMAX channel"),
+                              "url": YONGSAN_CHANNEL_URL}])
+        notes = ([guide, regular_opening_note(lang) if self.config.doomsday_regular else ""]
+                 if include_notes else [])
+        suffix = "".join("\n\n" + note for note in notes if note)
+        room = 3500 * 2 - len(suffix.encode("utf-16-le"))
+        return text.encode("utf-16-le")[:room].decode("utf-16-le", errors="ignore") + suffix, {"inline_keyboard": keyboard}
 
     def _handle_movie_command(self, chat_id, chat_type, command, argument):
         lang = self.state.language(chat_id)
@@ -359,7 +377,7 @@ class MovieWatcherMixin:
             mode_labels["seats"] = ("받지 않음 (취소표 중단)", "Off (seat alerts disabled)")
         intro += choose(lang, f"🔔 알림 종류: {mode_labels[mode][0]}\n\n",
                         f"🔔 Alerts: {mode_labels[mode][1]}\n\n")
-        menu, markup = self._movie_menu(chat_id)
+        menu, markup = self._movie_menu(chat_id, include_notes=False)  # footer includes the shared notes
         footer = choose(lang,
             "\n\n/movies — 영화 선택 다시 열기\n/status — 현재 설정\n/mode — 알림 종류 선택\n/desc — 자세한 사용법\n/language — 한국어 / English",
             "\n\n/movies — Reopen movie selection\n/status — Current settings\n/mode — Choose alert types\n/desc — Full guide\n/language — 한국어 / English")
@@ -559,6 +577,8 @@ EN_SETTINGS = (
 
 def _public_service_notes(lang, config):
     notes = []
+    if guide := channel_guide(lang, config):
+        notes.append(guide)
     if config.doomsday_regular:
         notes.append(regular_opening_note(lang))
     if config.open_only_mode:
