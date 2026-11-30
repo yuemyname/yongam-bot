@@ -93,6 +93,8 @@ DEFAULT_SCAN_MODE = SCAN_MODE_CURSOR
 # Alert categories a broadcast can belong to.  "system" messages (fetch error
 # notices) always reach every subscriber regardless of their preference.
 ALERT_OPEN = "open"
+# Never a subscriber category: addressed only to the verified broadcast channel.
+ALERT_CHANNEL_OPEN = "channel_open"
 ALERT_SEATS = "seats"
 # A classified seat-change alert rendered only with the subscriber's preferred
 # central-seat preset.  Keeping a separate category also makes queued Telegram
@@ -114,6 +116,7 @@ ALERT_REPLY = "reply"
 # are the reason this bot exists, so they always pre-empt seat changes and
 # operator announcements at the next short sender batch boundary.
 DELIVERY_CATEGORY_PRIORITIES = {
+    ALERT_CHANNEL_OPEN: -1,
     "movie": 0,
     ALERT_OPEN: 0,
     ALERT_REPLY: 5,
@@ -642,6 +645,7 @@ class Config:
     # Opt-in compatibility for installations that explicitly require a film picker.
     movie_selection_required: bool = False
     movie_selection_optional: bool = True
+    opening_channel_id: str = ""
     # Zero retains legacy combined scans. Positive values enable schedule-first
     # polling and a separate minimum interval for each showing's seat work.
     seat_poll_interval_seconds: int = 0
@@ -684,6 +688,11 @@ class Config:
 
         token = value("TELEGRAM_BOT_TOKEN")
         chat_id = value("TELEGRAM_CHAT_ID")
+        opening_channel_id = value("TELEGRAM_OPENING_CHANNEL_ID")
+        if opening_channel_id and not re.fullmatch(r"-100[0-9]+", opening_channel_id):
+            raise ConfigurationError("TELEGRAM_OPENING_CHANNEL_ID에는 확인한 채널의 숫자 ID(-100…)를 입력하세요.")
+        if opening_channel_id and opening_channel_id == chat_id:
+            raise ConfigurationError("공개 채널과 운영자 채팅은 다른 대상으로 설정하세요.")
         placeholders = {"", "여기에_봇_토큰", "여기에_채팅_ID", "YOUR_BOT_TOKEN", "YOUR_CHAT_ID"}
         if not allow_missing_telegram and token in placeholders:
             raise ConfigurationError("TELEGRAM_BOT_TOKEN을 .env에 입력하세요.")
@@ -805,6 +814,7 @@ class Config:
             open_only_mode=open_only_mode,
             telegram_bot_token=token,
             telegram_chat_id=chat_id,
+            opening_channel_id=opening_channel_id,
             api_url=value("CGV_API_URL", DEFAULT_API_URL),
             seat_api_url=value("CGV_SEAT_API_URL", DEFAULT_SEAT_API_URL),
             booking_url=value("CGV_BOOKING_URL", DEFAULT_BOOKING_URL),
@@ -3660,6 +3670,8 @@ class Watcher(MovieWatcherMixin):
             raise TelegramDeferred(retry_at) from exc
 
     def _send_or_queue_reply(self, text: str, *, chat_id: str, reply_markup: dict | None = None) -> bool:
+        if chat_id == self.config.opening_channel_id and chat_id:
+            raise TelegramError("신규 오픈 전용 채널에는 개인 답장을 보낼 수 없습니다.")
         try:
             self._send_telegram(text, chat_id=chat_id, **({"reply_markup": reply_markup} if reply_markup else {}))
         except TelegramDeferred:
@@ -4014,12 +4026,22 @@ class Watcher(MovieWatcherMixin):
         )
 
     @classmethod
-    def _ordered_delivery_candidates(cls, pending):
-        """Serialize showings, settings and the optional first-time welcome."""
+    def _ordered_delivery_candidates(cls, pending, opening_channel_id=""):
+        """Serialize movie replies. Give each channel post its first actual send before matching DMs."""
+        def opening_key(record):
+            return record.get("movie_no"), record.get("show_date"), record["text"]
+        channel_first = {opening_key(r) for _, r in pending
+                         if r["category"] == ALERT_CHANNEL_OPEN and r["chat_id"] == opening_channel_id
+                         and not r.get("attempts")} if opening_channel_id else set()
         summary_chats = set()
         candidates = []
         for item in sorted(pending, key=cls._delivery_sort_key):
             record = item[1]
+            if channel_first and record["category"] == ALERT_OPEN and opening_key(record) in channel_first:
+                # The per-chat send gate can defer a second channel post without
+                # making an API call. Wait just for its turn; a real failed attempt
+                # releases these DMs. Other openings remain independent.
+                continue
             if record["category"] in MOVIE_SELECTION_DELIVERIES:
                 if record["chat_id"] in summary_chats:
                     continue
@@ -4058,7 +4080,7 @@ class Watcher(MovieWatcherMixin):
             now = dt.datetime.now(dt.timezone.utc)
             # Include a backed-off summary head, not its ready continuation,
             # so this loop sleeps until retry instead of spinning on the tail.
-            pending = self._ordered_delivery_candidates(self.state.pending_deliveries())
+            pending = self._ordered_delivery_candidates(self.state.pending_deliveries(), self.config.opening_channel_id)
             due = [
                 item
                 for item in pending
@@ -4530,6 +4552,41 @@ class Watcher(MovieWatcherMixin):
             "\n".join(lines), category=ALERT_SYSTEM, recipients=operator
         )
 
+    def _publish_openings(self, text: str, sessions: Sequence[BookingSession]) -> tuple[int, int, int]:
+        """Only formatted, newly detected showings may reach the public channel."""
+        movie = sessions[0].movie_no or self.config.movie_no
+        day = sessions[0].date
+        channel = self.config.opening_channel_id
+        if not channel:
+            result = self._broadcast_message(text, category=ALERT_OPEN, show_date=day, movie_no=movie)
+            for session in sessions:
+                self.state.mark_notified(session.notification_key(
+                    site_no=self.config.site_no, movie_no=self.config.movie_no), session)
+            return result
+
+        with self.state._lock:
+            # One durable commit for channel + personalized copies + showing keys.
+            # No replay to the channel when starting with an existing history.
+            recipients = tuple(c for c in self.state.subscriber_ids_for(ALERT_OPEN, show_date=day, movie_no=movie)
+                               if c != channel)
+            for session in sessions:
+                self.state.mark_notified(session.notification_key(
+                    site_no=self.config.site_no, movie_no=self.config.movie_no), session)
+            self.state.queue_pending_delivery(channel, text, ALERT_CHANNEL_OPEN, show_date=day, movie_no=movie)
+            added = self.state.queue_broadcast_deliveries(recipients, text, ALERT_OPEN,
+                show_date=day, movie_no=movie, priority_recipient=str(self.config.telegram_chat_id).strip())
+            if not added:  # no new personal copies → queue_broadcast_deliveries did not save
+                self.state.save()
+        self.logger.info("신규 오픈 대기열: 채널 우선, 개인 대상 %d명, 영화 %s, 상영일 %s", len(recipients), movie, day)
+        if self._delivery_worker_running():
+            self._delivery_wake_event.set()
+        else:  # --once: use the same ordered delivery path; never send unrelated queued records.
+            batch = [(k, r) for k, r in self.state.pending_deliveries()
+                     if r["category"] in {ALERT_CHANNEL_OPEN, ALERT_OPEN}
+                     and r["text"] == text and r.get("movie_no") == movie and r.get("show_date") == day]
+            self._retry_pending_deliveries(batch)
+        return len(recipients), 0, len(recipients)  # accepted personal deliveries
+
     def _broadcast_message(
         self,
         text: str,
@@ -4571,6 +4628,8 @@ class Watcher(MovieWatcherMixin):
                 movie_no=movie_no,
             )
         )
+        if self.config.opening_channel_id:
+            subscriber_ids = tuple(c for c in subscriber_ids if c != self.config.opening_channel_id)
         if subscriber_ids and self._delivery_worker_running():
             added = self.state.queue_broadcast_deliveries(
                 subscriber_ids, text, category, show_date=show_date,
@@ -4709,6 +4768,9 @@ class Watcher(MovieWatcherMixin):
                 continue
             chat_id = record["chat_id"]
             category = record["category"]
+            if chat_id == self.config.opening_channel_id and category != ALERT_CHANNEL_OPEN:
+                changed = self.state.remove_pending_delivery(key) or changed
+                continue
             # A previous release may have queued a picker prompt just before
             # the switch. Keep real opening/seat deliveries and their dedup keys.
             if ((self.config.sitewide_rotation and category == "movie")
@@ -4725,7 +4787,11 @@ class Watcher(MovieWatcherMixin):
                 continue
             # ALERT_SYSTEM has no subscribers by design — it is addressed to
             # the operator — so ask the same source the original send used.
-            if category == ALERT_OPEN:
+            if category == ALERT_CHANNEL_OPEN:
+                if chat_id != self.config.opening_channel_id:
+                    changed = self.state.remove_pending_delivery(key) or changed
+                    continue
+            elif category == ALERT_OPEN:
                 # One queued entry already identifies one chat. Don't rescan the entire
                 # subscriber list per recipient when checking their current choices.
                 if not self.state.wants_show_alert(chat_id, category, record.get("movie_no") or self.config.movie_no, record.get("show_date")):
@@ -4787,7 +4853,7 @@ class Watcher(MovieWatcherMixin):
         ):
             remaining_records = []
             for item in group:
-                if self._is_operator_alert(item[1]["chat_id"], item[1]["category"]):
+                if item[1]["category"] == ALERT_CHANNEL_OPEN or self._is_operator_alert(item[1]["chat_id"], item[1]["category"]):
                     # One bounded attempt, then continue with subscribers even
                     # on a recipient-specific failure. Global 429 waits still
                     # stop every sender through the existing shared send gate.
@@ -4809,6 +4875,10 @@ class Watcher(MovieWatcherMixin):
                     changed = self.state.defer_pending_delivery(key, error.retry_at) or changed
                     continue
                 if error.recipient_gone:
+                    if chat_id == self.config.opening_channel_id:
+                        self.logger.error("채널 게시 거절: 채널 관리자·게시 권한을 확인하세요. 개인 알림은 유지합니다.")
+                        changed = self.state.remove_pending_delivery(key) or changed
+                        continue
                     self._drop_unreachable_subscriber(chat_id, error)
                     changed = True
                     continue
@@ -4826,6 +4896,8 @@ class Watcher(MovieWatcherMixin):
                     self.logger.warning("재전송 실패: %s", error)
                 continue
             changed = self.state.remove_pending_delivery(key) or changed
+            if chat_id == self.config.opening_channel_id:
+                self.logger.info("신규 오픈 채널 게시 성공")
             if not self._delivery_worker_running():
                 self.logger.info("재전송 성공: chat_id=%s", chat_id)
         if changed:
@@ -6061,7 +6133,7 @@ class Watcher(MovieWatcherMixin):
                 tally.bookable_movies[label] = tally.bookable_movies.get(label, 0) + 1
             if self.config.multi_movie_enabled and not self.dry_run:
                 self._observe_movies(show_date, sessions)
-            if self.config.multi_movie_enabled and not self.config.sitewide_rotation and not self.dry_run:
+            if self.config.multi_movie_enabled and not self.config.sitewide_rotation and not self.config.opening_channel_id and not self.dry_run:
                 watched = []
                 for session in sessions:
                     if self.state.anyone_wants_movie(session.movie_no):
@@ -6461,14 +6533,8 @@ class Watcher(MovieWatcherMixin):
                     self.config,
                     seat_snapshots=snapshots,
                 ):
-                    delivered, failed, total = self._broadcast_message(
-                        text,
-                        category=ALERT_OPEN,
-                        show_date=chunk_sessions[0].date,
-                        movie_no=chunk_sessions[0].movie_no or self.config.movie_no,
-                    )
+                    delivered, failed, total = self._publish_openings(text, chunk_sessions)
                     for session in chunk_sessions:
-                        self.state.mark_notified(session_keys[session], session)
                         verdicts[session_keys[session]] = (
                             "대기열·예매 오픈"
                             if self._delivery_worker_running()
@@ -6697,17 +6763,9 @@ class Watcher(MovieWatcherMixin):
             self.logger.info("드라이런: 신규 오픈 전용, 새 회차 %d개", len(new_sessions))
             return
         for text, chunk_sessions in message_chunks(new_sessions, self.config):
-            delivered, failed, total = self._broadcast_message(
-                text, category=ALERT_OPEN, show_date=chunk_sessions[0].date,
-                movie_no=chunk_sessions[0].movie_no or self.config.movie_no,
-            )
-            for session in chunk_sessions:
-                self.state.mark_notified(session.notification_key(
-                    site_no=self.config.site_no, movie_no=self.config.movie_no,
-                ), session)
+            delivered, failed, total = self._publish_openings(text, chunk_sessions)
             tally.new_sessions += len(chunk_sessions)
             tally.dirty = True
-            # The outbox is saved before these de-duplication records.
             self._flush_state(tally)
             self.logger.info(
                 "신규 오픈 전용: 새 회차 %d개, 대상 %d명, 접수/성공 %d명, 실패 %d명 (좌석 API 호출 없음)",
@@ -7217,6 +7275,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.info("신규 오픈 전용 운영: 일정 API만 조회, 좌석 API·취소표 알림 중단")
     else:
         logger.info("신규 오픈·잔여 좌석 운영: 좌석 API 403·429 대기는 일정 조회와 분리")
+    if config.opening_channel_id:
+        logger.info("신규 오픈 채널 연결 활성: 전체 영화 채널 우선 게시, 이후 개인 설정별 발송")
     if config.subscriptions_enabled:
         logger.info(
             "Telegram 명령은 CGV 조회와 별도로 %d초 간격으로 확인합니다.",

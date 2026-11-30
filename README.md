@@ -6,6 +6,8 @@ CGV 용산아이파크몰 IMAX의 예매 오픈과 예매 가능한 좌석을 Te
 
 ### 👉 [@yongambot](https://t.me/yongambot) — 봇 열고 `/start` 보내기
 
+**모든 영화의 신규 오픈을 먼저 보려면 [@cgvimax 채널](https://t.me/cgvimax)에 참여하세요.** 영화·요일을 골라 받고 싶다면 기존 개인 봇을 이용하세요. 채널과 개인 알림을 모두 켜면 같은 회차를 두 곳에서 볼 수 있습니다.
+
 소개 페이지: **https://yuemyname.github.io/yongam-bot/**
 
 - 영화: 기본은 용산 IMAX 모든 영화. `/movies`에서 한 편 이상 선택하면 해당 영화만 알립니다.
