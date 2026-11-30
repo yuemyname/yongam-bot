@@ -10,6 +10,14 @@ import dataclasses
 import datetime as dt
 import re
 
+DOOMSDAY_MOVIE_NO = "30001943"
+
+
+def regular_opening_note(lang):
+    return choose(lang,
+        "둠스데이 일반관 오픈도 채널에 게시합니다. 개인 알림은 /movies 에서 둠스데이를 선택한 경우에만 보냅니다.",
+        "Doomsday standard-screen openings also go to the channel. For personal alerts, use /movies and select Doomsday.")
+
 
 def choose(lang, ko, en):
     return en if lang == "en" else ko
@@ -55,6 +63,7 @@ def _movie_summary_chunks(header, blocks, limit=4000):
 
 
 class MovieStateMixin:
+    doomsday_regular = False
     all_imax_movies = False
     optional_movie_picker = False
     def configure_movies(self, movie_no, movie_label):
@@ -202,7 +211,8 @@ class MovieStateMixin:
                 for key, delivery in list(pending.items()):
                     if (delivery.get("chat_id") == str(chat_id)
                             and delivery.get("category") in {"open", "seats", "seats_sweet", "seats_unclassified", "movie_summary"}
-                            and (delivery.get("category") == "movie_summary" or selected or not self.optional_movie_picker)
+                            and (delivery.get("category") == "movie_summary" or delivery.get("explicit_movie_only")
+                                 or selected or not self.optional_movie_picker)
                             and (delivery.get("movie_no") or self.default_movie_no) == movie_no):
                         del pending[key]
             return True
@@ -212,6 +222,9 @@ class MovieStateMixin:
             catalog = copy.deepcopy(self.data.get("movie_catalog", {}))
             default = getattr(self, "default_movie_no", "30001323")
             catalog.setdefault(default, {"title": getattr(self, "default_movie_label", "오디세이"), "first_seen": "", "last_seen": ""})
+            if self.doomsday_regular:
+                # Selectable before opening, without fabricating an observation.
+                catalog.setdefault(DOOMSDAY_MOVIE_NO, {"title": "어벤져스: 둠스데이", "first_seen": "", "last_seen": ""})
             return catalog
 
     def movie_catalog_ready(self):
@@ -287,6 +300,8 @@ class MovieWatcherMixin:
             "New discoveries are announced but not selected automatically. Opening/seat alerts only cover selected movies.\nThe catalog includes previously observed movies. Select one to see cached upcoming showings."))
         if not self.state.movie_catalog_ready():
             text += choose(lang, "\n⏳ 최초 영화 목록 수집 중입니다.", "\n⏳ Building the initial catalog.")
+        if self.config.doomsday_regular:
+            text += "\n" + regular_opening_note(lang)
         return text[:3500], {"inline_keyboard": keyboard}
 
     def _handle_movie_command(self, chat_id, chat_type, command, argument):
@@ -445,7 +460,8 @@ class MovieWatcherMixin:
             for session in sessions:
                 remaining = (choose(lang, f"{session.remaining_seats}석", f"{session.remaining_seats} seats")
                              if session.remaining_seats is not None else choose(lang, "미확인", "Unknown"))
-                lines.append(f"{session.start_time} - {remaining}")
+                room = f" · {session.room_label}" if session.regular_room else ""
+                lines.append(f"{session.start_time} - {remaining}{room}")
             # All showings of this movie/date share the same booking URL.
             lines.append(self._booking_url(sessions[0], self.config))
             blocks.append("\n".join(lines))
@@ -543,6 +559,8 @@ EN_SETTINGS = (
 
 def _public_service_notes(lang, config):
     notes = []
+    if config.doomsday_regular:
+        notes.append(regular_opening_note(lang))
     if config.open_only_mode:
         notes.append(choose(lang,
             "⚠️ 현재 신규 오픈 전용 운영 중입니다. 잔여좌석 조회·알림은 중단되어 있습니다. 기존 '잔여좌석만' 구독자의 신규 오픈 수신 설정: /mode_open",
@@ -710,7 +728,8 @@ def localize_alert(text, language):
     }
     result = []
     for line in text.splitlines():
-        if line == "🎟️ CGV 예매 오픈 감지": line = "🎟️ CGV booking opened"
+        if line in ("🎟️ CGV 예매 오픈 감지", "🎟️ CGV 예매 오픈 감지 [IMAX]", "🎟️ CGV 예매 오픈 감지 [일반관]"):
+            line = line.replace("CGV 예매 오픈 감지", "CGV booking opened").replace("[일반관]", "[Standard]")
         elif line == "💺 CGV 예매 가능 좌석": line = "💺 CGV available seats"
         elif line.startswith("📅 상영일:"):
             line = line.replace("상영일:", "Show date:", 1)

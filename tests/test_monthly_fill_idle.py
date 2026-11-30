@@ -78,7 +78,7 @@ class FillIdleTests(unittest.TestCase):
         self.enable_movies()
         self.show(16, self.dune)
         self.show(16, self.avengers, siteNo="0001")
-        self.show(16, self.avengers, scnsNm="1관", movkndDsplNm="2D", scnsNo="001")
+        self.show(16, self.avengers, scnsNm="4DX관", movkndDsplNm="4DX", scnsNo="001")
         self.show(20, self.dune)
         self.assertEqual(self.cycle_days()[:2], list(self.pins))
         self.assertFalse(self.w.state.opening_progress()[0])
@@ -170,6 +170,16 @@ class FillIdleTests(unittest.TestCase):
         self.show(21, self.dune)
         self.assertEqual(self.cycle_days()[0], self.dec(21))
         self.assertEqual(self.cycle_days()[:2], [self.dec(21), self.dec(22)])
+
+    def test_standard_doomsday_opening_advances_its_frontier_not_dunes(self):
+        self.enable_movies()
+        self.show(16, self.avengers, scnsNm="1관", movkndDsplNm="2D", scnsNo="001")
+        self.show(17, self.avengers, scnsNm="2관", movkndDsplNm="2D", scnsNo="002")
+        self.show(23, self.dune, scnsNm="2관", movkndDsplNm="2D", scnsNo="002")
+        self.cycle_days()
+        self.assertTrue(self.w.state.opening_progress()[0])
+        self.boot()
+        self.assertEqual(self.cycle_days()[:2], [self.dec(18), self.dec(21)])
 
     def test_shared_frontier_queries_once_and_rotates_holes_without_starving_normal_dates(self):
         self.enable_movies()

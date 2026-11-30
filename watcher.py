@@ -37,7 +37,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from cgv_header_probe import run_header_probe_once
 from cgv_wire_trace import WireHeaderTrace
 from cgv_public_matrix import run_matrix_once
-from movie_features import MovieStateMixin, MovieWatcherMixin, localize_alert, public_welcome
+from movie_features import DOOMSDAY_MOVIE_NO, MovieStateMixin, MovieWatcherMixin, localize_alert, public_welcome
 
 
 APP_NAME = "CGV Telegram Watcher"
@@ -669,6 +669,10 @@ class Config:
         return self.sitewide_rotation and self.movie_selection_optional
 
     @property
+    def doomsday_regular(self) -> bool:
+        return self.site_no == "0013" and self.optional_movie_picker and self.open_only_mode
+
+    @property
     def all_imax_movies(self) -> bool:
         return self.sitewide_rotation and not self.movie_selection_optional
 
@@ -1080,10 +1084,20 @@ class BookingSession:
     total_seats: int | None = None
     movie_no: str = ""
     movie_label: str = ""
+    regular_room: str = ""  # nonempty only for confirmed standard rooms in the scoped exception
+
+    @property
+    def showing_identity(self) -> tuple[str, str, str, str]:
+        return self.date, self.start_time, self.movie_no, self.regular_room
+
+    @property
+    def room_label(self) -> str:
+        return self.screen_name if re.search(r"\d+\s*관", self.screen_name) else f"{self.screen_name} ({self.regular_room})"
 
     def notification_key(self, *, site_no: str, movie_no: str) -> str:
         # The user-visible uniqueness requirement is a show date and start time.
-        return f"{site_no}:{self.movie_no or movie_no}:{self.date}:{self.start_time}"
+        key = f"{site_no}:{self.movie_no or movie_no}:{self.date}:{self.start_time}"
+        return f"{key}:regular:{self.regular_room}" if self.regular_room else key
 
     def start_datetime(self, timezone_name: str) -> dt.datetime | None:
         """Local start time, or None when the schedule had no usable time."""
@@ -1309,6 +1323,25 @@ def _imax_match(
     return False, ""
 
 
+def _standard_room(context, screen_no):
+    """Require an ordinary room label; a 2D film alone does not make a specialty room standard."""
+    labels = [v for k, v in context if _normalized_key(k) in SCREEN_NAME_KEYS | FORMAT_NAME_KEYS]
+    if re.search(r"4DX|SCREEN\s*X|스크린\s*X|DOLBY|돌비|GOLD|골드|CINE\s*(?:DE|LIVING|FORET)|씨네|"
+                 r"프라이빗|PRIVATE|PREMIUM|프리미엄|SPHERE|스피어|STARIUM|스타리움|ART\s*HOUSE|아트하우스|"
+                 r"박찬욱|TEMPUR|템퍼|SOUND\s*X|사운드\s*X", " ".join(labels), re.I):
+        return "", ""
+    for label in (v for k, v in context if _normalized_key(k) in SCREEN_NAME_KEYS):
+        # Prefer the actual auditorium name over a generic format label.
+        name = " ".join(label.split())
+        match = re.fullmatch(r"(?:일반\s*)?(\d+)\s*관(?:\s*[\[(]?(?:4K\s*)?(?:LASER|레이저|리클라이너"
+                             r"|컴포트(?:석)?|2D|3D|\d+층)[\])]?)?", name, re.I)
+        if match:
+            return (screen_no or match[1]), name
+    if screen_no and any(re.fullmatch(r"일반(?:관|상영관)?|STANDARD", v.strip(), re.I) for v in labels):
+        return screen_no, "일반관"
+    return "", ""
+
+
 def extract_sessions(
     payload: Any,
     *,
@@ -1318,9 +1351,10 @@ def extract_sessions(
     strict_imax_match: bool = True,
     expected_site: str | None = None,
     require_movie: bool = False,
+    doomsday_regular: bool = False,
 ) -> list[BookingSession]:
     """Extract showtimes defensively from CGV's nested JSON response."""
-    sessions: dict[tuple[str, str, str], BookingSession] = {}
+    sessions: dict[tuple[str, str, str, str], BookingSession] = {}
 
     def completeness(session: BookingSession) -> int:
         text_fields = (
@@ -1350,21 +1384,27 @@ def extract_sessions(
         # A movie title can contain "IMAX" even in an ordinary auditorium.
         # Theater-wide discovery must rely on the screen's own properties.
         imax_context = tuple((k, v) for k, v in context if _normalized_key(k) in SCREEN_NAME_KEYS | FORMAT_NAME_KEYS | IMAX_CODE_KEYS) if require_movie else context
+        if require_movie:
+            # A theatre-wide request may echo its scope (08) alongside ordinary rooms.
+            imax_context = tuple((k, v) for k, v in imax_context if _normalized_key(k) != "rtctlscopcd")
         is_imax, matched_format = _imax_match(
             imax_context, keywords=keywords, code_values=code_values
         )
-        if strict_imax_match and not is_imax:
+        screen_no = _context_value(mapping, context, SCREEN_NO_KEYS)
+        room, regular_name = "", ""
+        if not is_imax and doomsday_regular and require_movie and expected_site == "0013" and movie_no == DOOMSDAY_MOVIE_NO:
+            room, regular_name = _standard_room(context, screen_no)
+        if strict_imax_match and not is_imax and not room:
             continue
 
         raw_date = _direct_value(mapping, DATE_KEYS)
         show_date = _normalize_date(raw_date, requested_date)
         end_time = _normalize_time(_direct_value(mapping, END_TIME_KEYS))
-        screen_name = _context_value(mapping, context, SCREEN_NAME_KEYS)
+        screen_name = regular_name or _context_value(mapping, context, SCREEN_NAME_KEYS)
         format_name = _context_value(mapping, context, FORMAT_NAME_KEYS)
         if not format_name:
-            format_name = matched_format or "IMAX 후보"
+            format_name = "일반관" if room else matched_format or "IMAX 후보"
         schedule_id = _context_value(mapping, context, SCHEDULE_ID_KEYS)
-        screen_no = _context_value(mapping, context, SCREEN_NO_KEYS)
         screen_sequence = _context_value(mapping, context, SCREEN_SEQUENCE_KEYS)
         remaining_seats = _nonnegative_int(
             _direct_value(mapping, REMAINING_SEAT_KEYS)
@@ -1384,10 +1424,11 @@ def extract_sessions(
             total_seats=total_seats,
             movie_no=movie_no,
             movie_label=movie_label,
+            regular_room=room,
         )
         # Yongsan has one IMAX screen.  Date + start time avoids duplicate
         # alerts when the same session appears in multiple response branches.
-        identity = (session.date, session.start_time, session.movie_no)
+        identity = session.showing_identity
         existing = sessions.get(identity)
         if existing is None or completeness(session) > completeness(existing):
             sessions[identity] = session
@@ -2542,6 +2583,7 @@ class StateStore(MovieStateMixin):
         seats_available: int | None = None,
         movie_no: str | None = None, reply_markup: dict | None = None,
         priority_recipient: str | None = None,
+        explicit_movie_only: bool = False,
     ) -> int:
         """Save the rotated outbox and its cursor together before sending."""
 
@@ -2556,6 +2598,7 @@ class StateStore(MovieStateMixin):
                     chat_id, text, category, show_date=show_date,
                     show_time=show_time, seats_available=seats_available,
                     movie_no=movie_no, reply_markup=reply_markup,
+                    explicit_movie_only=explicit_movie_only,
                 ):
                     added += 1
                     if first_added is None and chat_id != priority_recipient:
@@ -2578,6 +2621,7 @@ class StateStore(MovieStateMixin):
         seats_available: int | None = None,
         movie_no: str | None = None,
         reply_markup: dict | None = None,
+        explicit_movie_only: bool = False,
     ) -> bool:
         """Persist one Telegram delivery without duplicating the outbox."""
 
@@ -2609,6 +2653,8 @@ class StateStore(MovieStateMixin):
                 "attempts": 0,
                 "next_attempt_at": "",
             }
+            if explicit_movie_only:
+                bucket[key]["explicit_movie_only"] = True
             if retry_at and retry_at > now:
                 bucket[key]["expires_at"] = expires_at.isoformat()
             return True
@@ -2772,6 +2818,8 @@ class StateStore(MovieStateMixin):
                         "reply_markup": copy.deepcopy(raw.get("reply_markup")) if isinstance(raw.get("reply_markup"), dict) else None,
                     }
                     show_date = raw.get("show_date")
+                    if raw.get("explicit_movie_only") is True:
+                        copied["explicit_movie_only"] = True
                     if isinstance(show_date, str) and show_date:
                         copied["show_date"] = show_date
                     show_time = raw.get("show_time")
@@ -2940,9 +2988,10 @@ class StateStore(MovieStateMixin):
                 if self.wants_show_alert(chat_id, category, movie_no, show_date)
             )
 
-    def wants_show_alert(self, chat_id, category, movie_no, show_date):
+    def wants_show_alert(self, chat_id, category, movie_no, show_date, *, explicit_movie_only=False):
         return (self.is_subscribed(chat_id)
                 and category in ALERT_MODES[self.alert_mode(chat_id)]
+                and (not explicit_movie_only or movie_no in self.selected_movies(chat_id))
                 and self.wants_movie(chat_id, movie_no)
                 and self.wants_show_date(chat_id, show_date))
 
@@ -3441,9 +3490,9 @@ def message_chunks(
     chunks: list[tuple[str, list[BookingSession]]] = []
     unclassified_keys = unclassified_keys or set()
     seat_snapshots = seat_snapshots or {}
-    sessions_by_date: dict[tuple[str, str], list[BookingSession]] = {}
+    sessions_by_date: dict[tuple[str, str, bool], list[BookingSession]] = {}
     for session in sessions:
-        sessions_by_date.setdefault((session.date, session.movie_no), []).append(session)
+        sessions_by_date.setdefault((session.date, session.movie_no, bool(session.regular_room)), []).append(session)
 
     def render(date_sessions: Sequence[BookingSession]) -> str:
         show_date = date_sessions[0].date
@@ -3459,11 +3508,16 @@ def message_chunks(
                     open_only_mode=config.open_only_mode,
                 )
             ]
+            if session.regular_room:
+                session_lines[0] += f" · {session.room_label}"
             if seat_line := _available_seat_line(seat_snapshots.get(key)):
                 session_lines.append(f"  {seat_line}")
             lines.append("\n".join(session_lines))
+        first = date_sessions[0]
+        badge = (" [일반관]" if first.regular_room else " [IMAX]") if (
+            config.doomsday_regular and first.movie_no == DOOMSDAY_MOVIE_NO) else ""
         return (
-            "🎟️ CGV 예매 오픈 감지\n"
+            f"🎟️ CGV 예매 오픈 감지{badge}\n"
             + _alert_date_banner(show_date)
             + "\n"
             + f"영화: {date_sessions[0].movie_label or config.movie_label} ({date_sessions[0].movie_no or config.movie_no})\n"
@@ -3658,6 +3712,7 @@ class Watcher(MovieWatcherMixin):
         self.state.configure_movies(config.movie_no, config.movie_label)
         self.state.all_imax_movies = config.all_imax_movies
         self.state.optional_movie_picker = config.optional_movie_picker
+        self.state.doomsday_regular = config.doomsday_regular
         self.state.configure_opening_watch(config)
         # Validate a persisted wait before any sender can start (fail closed).
         self.state.telegram_send_retry_at()
@@ -4466,8 +4521,8 @@ class Watcher(MovieWatcherMixin):
 
     def _extract_sessions(
         self, payloads: Mapping[dt.date, Any]
-    ) -> dict[tuple[str, str, str], BookingSession]:
-        session_map: dict[tuple[str, str, str], BookingSession] = {}
+    ) -> dict[tuple[str, str, str, str], BookingSession]:
+        session_map = {}
         for show_date, payload in payloads.items():
             for session in extract_sessions(
                 payload,
@@ -4477,8 +4532,9 @@ class Watcher(MovieWatcherMixin):
                 strict_imax_match=True if self.config.multi_movie_enabled else self.config.strict_imax_match,
                 expected_site=self.config.site_no if self.config.multi_movie_enabled else None,
                 require_movie=self.config.multi_movie_enabled,
+                doomsday_regular=self.config.doomsday_regular,
             ):
-                session_map[(session.date, session.start_time, session.movie_no)] = session
+                session_map[session.showing_identity] = session
         return session_map
 
     def _split_closed_sessions(
@@ -4506,7 +4562,7 @@ class Watcher(MovieWatcherMixin):
         return bookable, closed
 
     def _advance_frontier(
-        self, session_map: Mapping[tuple[str, str, str], BookingSession]
+        self, session_map: Mapping[tuple[str, str, str, str], BookingSession]
     ) -> bool:
         if not session_map:
             return False
@@ -4675,7 +4731,8 @@ class Watcher(MovieWatcherMixin):
         movie = sessions[0].movie_no or self.config.movie_no
         day = sessions[0].date
         channel = self.config.opening_channel_id
-        if not channel:
+        explicit = bool(sessions[0].regular_room)
+        if not channel and not explicit:
             result = self._broadcast_message(text, category=ALERT_OPEN, show_date=day, movie_no=movie)
             for session in sessions:
                 self.state.mark_notified(session.notification_key(
@@ -4686,13 +4743,15 @@ class Watcher(MovieWatcherMixin):
             # One durable commit for channel + personalized copies + showing keys.
             # No replay to the channel when starting with an existing history.
             recipients = tuple(c for c in self.state.subscriber_ids_for(ALERT_OPEN, show_date=day, movie_no=movie)
-                               if c != channel)
+                               if c != channel and (not explicit or movie in self.state.selected_movies(c)))
             for session in sessions:
                 self.state.mark_notified(session.notification_key(
                     site_no=self.config.site_no, movie_no=self.config.movie_no), session)
-            self.state.queue_pending_delivery(channel, text, ALERT_CHANNEL_OPEN, show_date=day, movie_no=movie)
+            if channel:
+                self.state.queue_pending_delivery(channel, text, ALERT_CHANNEL_OPEN, show_date=day, movie_no=movie)
             added = self.state.queue_broadcast_deliveries(recipients, text, ALERT_OPEN,
-                show_date=day, movie_no=movie, priority_recipient=str(self.config.telegram_chat_id).strip())
+                show_date=day, movie_no=movie, priority_recipient=str(self.config.telegram_chat_id).strip(),
+                explicit_movie_only=explicit)
             if not added:  # no new personal copies → queue_broadcast_deliveries did not save
                 self.state.save()
         self.logger.info("신규 오픈 대기열: 채널 우선, 개인 대상 %d명, 영화 %s, 상영일 %s", len(recipients), movie, day)
@@ -4912,7 +4971,8 @@ class Watcher(MovieWatcherMixin):
             elif category == ALERT_OPEN:
                 # One queued entry already identifies one chat. Don't rescan the entire
                 # subscriber list per recipient when checking their current choices.
-                if not self.state.wants_show_alert(chat_id, category, record.get("movie_no") or self.config.movie_no, record.get("show_date")):
+                if not self.state.wants_show_alert(chat_id, category, record.get("movie_no") or self.config.movie_no, record.get("show_date"),
+                                                   explicit_movie_only=record.get("explicit_movie_only")):
                     changed = self.state.remove_pending_delivery(key) or changed
                     continue
             elif category == ALERT_REPLY:
@@ -4955,7 +5015,8 @@ class Watcher(MovieWatcherMixin):
                     if (key not in self.state.data["pending_deliveries"]
                             or not self.state.is_subscribed(chat_id)
                             or (record["category"] == ALERT_OPEN and not self.state.wants_show_alert(
-                                chat_id, ALERT_OPEN, record.get("movie_no") or self.config.movie_no, record.get("show_date")))
+                                chat_id, ALERT_OPEN, record.get("movie_no") or self.config.movie_no, record.get("show_date"),
+                                explicit_movie_only=record.get("explicit_movie_only")))
                             or not self.state.wants_movie(chat_id, record.get("movie_no") or self.config.movie_no)):
                         return key, chat_id, None
             try:
@@ -7087,7 +7148,7 @@ class Watcher(MovieWatcherMixin):
             )
 
         self.logger.info(
-            "일정에서 확인한 IMAX 영화(미마감): %s | 좌석 수신 대상 없어 생략 %d회차, 좌석 상세 요청 %d건",
+            "일정에서 확인한 알림 대상 영화(미마감): %s | 좌석 수신 대상 없어 생략 %d회차, 좌석 상세 요청 %d건",
             ", ".join(f"{label} {n}회차" for label, n in sorted(tally.bookable_movies.items()))
             or "성공한 날짜에서 확인된 회차 없음",
             len(tally.no_seat_audience), tally.seat_map_attempts,
@@ -7189,7 +7250,7 @@ class Watcher(MovieWatcherMixin):
             )
 
         self.logger.info(
-            "조회 완료: 성공 %d일, 오류 %d일, IMAX 회차 %d개, 신규 %d개, "
+            "조회 완료: 성공 %d일, 오류 %d일, 대상 회차 %d개, 신규 %d개, "
             "예매 가능 좌석 %d개, A열만 남아 제외 %d개, "
             "0석 제외 %d개, 예매 마감 제외 %d개, 좌석판별 대기 %d개, "
             "미판별 7석 이상 알림 %d개, "
@@ -7457,6 +7518,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.info("전체 영화 알림: 영화 선택 없이 IMAX 신규 회차·취소표, 알림 종류와 필터는 유지")
     elif config.optional_movie_picker:
         logger.info("영화 선택: /movies 활성화, 미선택 시 전체 영화 · 선택 시 해당 영화만 발송. 극장 일정 조회 순서는 유지")
+        if config.doomsday_regular:
+            logger.info("용산 일반관 오픈 감시 활성: 둠스데이 (%s)만 포함, 개인은 명시적 선택자만, 채널 게시 %s",
+                        DOOMSDAY_MOVIE_NO, "활성" if config.opening_channel_id else "비활성")
     elif config.multi_movie_enabled:
         logger.info("다중 영화 운영: 극장별 일정 조회, IMAX만 추출, /movies 영화 선택 활성화 (최초 목록 %s)",
                     "완료" if watcher.state.movie_catalog_ready() else "수집 중")
