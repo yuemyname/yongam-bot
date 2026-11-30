@@ -3527,6 +3527,11 @@ class ScanPlan:
     priority_rotation: tuple[dt.date, ...] = ()
     movie_targets: tuple[tuple[str, dt.date], ...] = ()
     seat_rotation: tuple[dt.date, ...] = ()
+    opening_phase: str = ""
+    # Only these dates can start without room in the current minute.
+    core_dates: tuple[dt.date, ...] = ()
+    neighbor_dates: tuple[dt.date, ...] = ()
+    gap_assignments: tuple[tuple[str, dt.date], ...] = ()
 
     def probe_hit(self, latest_session_date: str) -> bool:
         if self.open_end is None or not latest_session_date:
@@ -4221,6 +4226,61 @@ class Watcher(MovieWatcherMixin):
                         movie_targets=targets, priority_dates=priority, priority_rotation=page,
                         seat_rotation=seats, monthly_rotation=sweep)
 
+    def _plan_continuous_openings(self, window) -> ScanPlan:
+        targets = self.config.opening_targets()
+        def plan(phase, core, extra=(), *, neighbors=(), gaps=()):
+            priority = tuple(dict.fromkeys(day for day in (*core, *extra) if day in window))
+            page = self.state.least_recent_schedule_dates([day for day in window if day not in priority])
+            return ScanPlan(priority + page, full_scan=False, window_end=window[-1],
+                            priority_dates=priority, monthly_rotation=page, opening_phase=phase,
+                            core_dates=tuple(day for day in priority if day in core),
+                            neighbor_dates=tuple(neighbors), gap_assignments=tuple(gaps))
+
+        opened, latest = self.state.opening_progress()
+        if len(targets) != 2 or not opened:
+            return plan("anchors" if len(targets) == 2 else "",
+                        (self.config.monthly_priority_date, self.config.monthly_priority_from))
+
+        (_, first), (_, second) = targets
+        complete, checked, cursors = self.state.opening_scan_checkpoint()
+        step = dt.timedelta(days=1)
+        if not complete:
+            # The triggering date is already confirmed. Check the other anchor, then
+            # alternate offsets from the ORIGINAL anchors, not newly discovered maxima.
+            batch = [second] + [anchor + offset * step for offset in range(1, 5)
+                                for anchor in (first, second)]
+            pending = tuple(day for day in dict.fromkeys(batch) if day != first and day in window
+                            and day.isoformat() not in checked)
+            if pending:
+                return plan("neighbors", (second,) if second in pending else (), pending, neighbors=pending)
+
+        known = self.state.observed_movie_dates()
+        core, rings = [], {}
+        for number, anchor in targets:
+            last = latest.get(number)
+            candidate = max(anchor, last + step) if last else anchor
+            if candidate in window:
+                core.append(candidate)
+            missing = [d for d in window if last and anchor <= d < last
+                       and d.isoformat() not in known.get(number, ())]
+            cursor = cursors.get(number, "")
+            rings[number] = [d for d in missing if d.isoformat() > cursor] + [
+                d for d in missing if d.isoformat() <= cursor]
+        # One hole per film first; if only one film has holes, give it both slots.
+        gaps = []
+        claimed = set(core)
+        for _ in range(2):
+            for number, _anchor in targets:
+                day = next((d for d in rings[number] if d not in claimed), None)
+                if day is not None:
+                    claimed.add(day)
+                    gaps.append((number, day))
+                    if len(gaps) == 2:
+                        break
+            if len(gaps) == 2:
+                break
+        return plan("next", core, [d for _, d in gaps], gaps=gaps)
+
     def _plan_scan(self, today: dt.date) -> ScanPlan:
         """Choose the dates to request this cycle.
 
@@ -4236,15 +4296,12 @@ class Watcher(MovieWatcherMixin):
 
         if self.config.scan_mode == SCAN_MODE_MONTHLY:
             if self.config.sitewide_rotation:
-                # Always pin the exact dates (even after one opens). The remaining
-                # dates form ONE persistent ring, independent of films and seats.
+                if self.config.continuous_opening_scan:
+                    return self._plan_continuous_openings(window)
+                # Legacy bounded ring pins the two exact dates even after they open.
                 pins = tuple(d for d in window if d in (
                     self.config.monthly_priority_date, self.config.monthly_priority_from))
                 rest = [d for d in window if d not in pins]
-                if self.config.continuous_opening_scan:
-                    page = self.state.least_recent_schedule_dates(rest)
-                    return ScanPlan(pins + page, full_scan=False, window_end=window[-1],
-                                    priority_dates=pins, monthly_rotation=page)
                 last = self.state.monthly_last_date()
                 if last is not None:
                     rest = [d for d in rest if d > last] + [d for d in rest if d <= last]
@@ -6844,24 +6901,44 @@ class Watcher(MovieWatcherMixin):
             )
 
     def _scan_until_next_pin(self, plan: ScanPlan, errors: dict[dt.date, str],
-                             tally: _CycleTally, next_tick: float) -> list[dt.date]:
+                             tally: _CycleTally, next_tick: float) -> tuple[list[dt.date], ScanPlan]:
         # Reserve the post-response spacing before the next minute's first pin.
         # Don't start a nearly-expired request just to use the last fraction of a slot.
         finish_by = next_tick - self._cgv_spacing() - 0.25
         attempted = []
-        for day in plan.dates:
+        queue = iter(plan.dates)
+        for_initial_trigger = plan.opening_phase == "anchors"
+        while (day := next(queue, None)) is not None:
             if tally.rate_limited:
                 break
-            priority = day in plan.priority_dates
-            if not priority:
+            core = day in plan.core_dates
+            if not core:
                 earliest = time.monotonic()
                 if self._last_cgv_request_finished_at is not None:
                     earliest = max(earliest, self._last_cgv_request_finished_at + self._cgv_spacing())
                 if earliest + 1.5 > finish_by:
                     break
-            self._scan_and_alert((day,), errors, tally, deadline=None if priority else finish_by)
+            self._scan_and_alert((day,), errors, tally, deadline=None if core else finish_by)
             attempted.append(day)
-        return attempted
+            if tally.rate_limited or self.dry_run:
+                continue
+            if day in plan.neighbor_dates or any(d == day for _, d in plan.gap_assignments):
+                self.state.mark_opening_scan_step(day, neighbors=plan.neighbor_dates, failed=day in errors,
+                                                 movies=[n for n, d in plan.gap_assignments if d == day])
+                tally.dirty = True
+                if day in plan.neighbor_dates:
+                    self._flush_state(tally)  # resume the one-off sweep after interruption
+            if for_initial_trigger and day == self.config.monthly_priority_date and self.state.opening_progress()[0]:
+                for_initial_trigger = False
+                after = self._plan_continuous_openings(sorted(plan.dates))
+                priority = tuple(dict.fromkeys((*attempted, *after.priority_dates)))
+                rest = tuple(d for d in after.monthly_rotation if d not in priority)
+                plan = dataclasses.replace(after, dates=priority + rest, priority_dates=priority,
+                                           monthly_rotation=rest)
+                queue = (d for d in plan.dates if d not in attempted)
+                self.logger.info("지정 영화 첫 오픈: 같은 주기 우선 조회로 전환 (%s)",
+                                 ", ".join(str(d) for d in after.priority_dates))
+        return attempted, plan
 
     def run_cycle(self) -> CycleResult:
         if self._cgv_recovery_blocks_scan():
@@ -6924,7 +7001,11 @@ class Watcher(MovieWatcherMixin):
             frontier.isoformat() if (frontier := self.state.frontier_date) else "미관측",
         )
         if self.config.continuous_opening_scan:
-            dates = self._scan_until_next_pin(plan, errors, tally, cycle_started + self.config.poll_interval_seconds)
+            dates, plan = self._scan_until_next_pin(plan, errors, tally, cycle_started + self.config.poll_interval_seconds)
+            if plan.opening_phase:
+                phase = {"anchors": "첫 오픈 대기", "neighbors": "첫 오픈 주변 날짜", "next": "영화별 다음 날·빈 날짜"}
+                self.logger.info("영화 우선 감시: %s | 우선 시도 순서: %s", phase[plan.opening_phase],
+                                 ", ".join(str(d) for d in dates if d in plan.priority_dates) or "-")
             self.logger.info("월간 연속 조회: 우선 %d일, 일반 %d일 시도, %d일 이월, 경과 %.1f초",
                              sum(d in plan.priority_dates for d in dates), sum(d not in plan.priority_dates for d in dates),
                              len(plan.dates) - len(dates), time.monotonic() - cycle_started)

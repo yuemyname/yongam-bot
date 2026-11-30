@@ -124,6 +124,31 @@ class MovieStateMixin:
                 return False, {}
             return watch[0]["opened"], {n: dt.date.fromisoformat(d) for n, d in watch[0]["latest"].items()}
 
+    def opening_scan_checkpoint(self):
+        """Read the one-off sweep and per-movie gap cursors without mutating state."""
+        with self._lock:
+            record = self._opening_watch[0]
+            return (record.get("neighbors_complete", False), set(record.get("neighbors_checked", ())),
+                    dict(record.get("last_priority_gap", {})))
+
+    def mark_opening_scan_step(self, day, *, neighbors=(), failed=False, movies=()):
+        with self._lock:
+            record = self._opening_watch[0]
+            if day in neighbors:
+                key = day.isoformat()
+                checked = record.setdefault("neighbors_checked", {})
+                if failed:
+                    failures = record.setdefault("neighbor_errors", {})
+                    failures[key] = failures.get(key, 0) + 1
+                # Retry an ordinary error on the next pass, then return it to
+                # regular monitoring. Access/rate-limit stops never reach here.
+                if not failed or failures[key] >= 2:
+                    checked[key] = True
+                if all(d.isoformat() in checked for d in neighbors):
+                    record["neighbors_complete"] = True
+            for number in movies:
+                record.setdefault("last_priority_gap", {})[number] = day.isoformat()
+
     def language(self, chat_id):
         with self._lock:
             return "en" if self.data.get("languages", {}).get(str(chat_id)) == "en" else "ko"

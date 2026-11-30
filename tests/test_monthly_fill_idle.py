@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from test_watcher import make_config, _kst
+from test_movies import row
 from watcher import Config, Watcher, FetchError, CgvClient
 
 
@@ -29,6 +30,8 @@ class FillIdleTests(unittest.TestCase):
             self.addCleanup(mocker.stop)
         self.calls = []
         self.fault = None
+        self.rows = {}
+        self.latency = .2
         self.boot()
 
     def advance(self, seconds):
@@ -42,11 +45,114 @@ class FillIdleTests(unittest.TestCase):
         self.w.cgv = Mock()
         def fetch(day, **options):
             self.calls.append((day,self.now,options))
-            self.advance(.2)
+            self.advance(self.latency)
             if self.fault and self.fault[0] == day:
                 raise FetchError("HTTP " + str(self.fault[1]))
-            return {"data":[]}
+            return {"data": self.rows.get(day, [])}
         self.w.cgv.fetch_date.side_effect = fetch
+
+    def enable_movies(self):
+        self.avengers, self.dune = "30001943", "30001790"
+        self.cfg = dataclasses.replace(self.cfg, monthly_pin_movie_no=self.avengers,
+                                       monthly_follow_movies=(self.dune, self.avengers))
+        self.boot()
+
+    def show(self, day, movie, **fields):
+        self.rows.setdefault(self.dec(day), []).append(
+            row(movie, movie, scnYmd=f"202612{day:02}", frSeatCnt=0, **fields))
+
+    @staticmethod
+    def dec(day):
+        return dt.date(2026, 12, day)
+
+    def cycle_days(self):
+        self.calls.clear()
+        self.w.run_cycle()
+        self.w.cgv.fetch_seat_snapshot.assert_not_called()
+        days = [d for d, _, _ in self.calls]
+        self.assertEqual(len(days), len(set(days)))
+        self.now = 1000. + (int((self.now - 1000.) // 60) + 1) * 60
+        return days
+
+    def test_exact_trigger_then_alternate_neighbors_in_same_cycle_next_days_then_hole(self):
+        self.enable_movies()
+        self.show(16, self.dune)
+        self.show(16, self.avengers, siteNo="0001")
+        self.show(16, self.avengers, scnsNm="1관", movkndDsplNm="2D", scnsNo="001")
+        for d in (18, 19):
+            self.show(d, self.avengers)
+        self.show(20, self.dune)
+        self.assertEqual(self.cycle_days()[:2], list(self.pins))
+        self.assertFalse(self.w.state.opening_progress()[0])
+        self.show(16, self.avengers)
+        expected = [16, 21, 17, 22, 18, 23, 19, 24, 20, 25]
+        days = self.cycle_days()
+        self.assertEqual(days[:10], [self.dec(d) for d in expected])
+        self.assertGreater(len(days), 10)
+        self.rows.clear()  # removing/selling out a previously observed day cannot undo it
+        self.boot()
+        self.assertEqual(self.w._plan_scan(self.today).priority_dates, tuple(self.dec(d) for d in (20, 21, 17)))
+        self.assertEqual(self.cycle_days()[:3], [self.dec(d) for d in (20, 21, 17)])
+
+    def test_429_in_sweep_resumes_only_unfinished_after_restart(self):
+        self.enable_movies()
+        self.show(16, self.avengers)
+        self.fault = (self.dec(22), 429)
+        self.assertEqual(self.cycle_days(), [self.dec(d) for d in (16, 21, 17, 22)])
+        self.fault = None
+        self.boot()
+        self.assertEqual(self.w._plan_scan(self.today).neighbor_dates,
+                         tuple(self.dec(d) for d in (22, 18, 23, 19, 24, 20, 25)))
+        self.assertEqual(self.cycle_days()[0], self.dec(22))
+        self.assertEqual(self.w._plan_scan(self.today).opening_phase, "next")
+
+    def test_oneoff_errors_get_another_pass_without_stalling_transition_forever(self):
+        self.enable_movies()
+        self.show(16, self.avengers)
+        self.fault = (self.dec(17), 500)
+        self.cycle_days()
+        self.boot()
+        self.assertEqual(self.w._plan_scan(self.today).neighbor_dates, (self.dec(17),))
+        self.cycle_days()
+        plan = self.w._plan_scan(self.today)
+        self.assertEqual(plan.opening_phase, "next")
+        self.assertIn(self.dec(17), plan.dates)
+
+    def test_slow_sweep_respects_minute_and_picks_up_unattempted_neighbors(self):
+        self.enable_movies()
+        self.show(16, self.avengers)
+        self.latency = 8
+        days = self.cycle_days()
+        ordered = [self.dec(d) for d in (16, 21, 17, 22, 18, 23, 19, 24, 20, 25)]
+        self.assertEqual(days, ordered[:len(days)])
+        self.assertLess(len(days), len(ordered))
+        self.assertTrue(all(o.get("single_attempt") for _, _, o in self.calls[2:]))
+        self.boot()
+        remaining = self.w._plan_scan(self.today).neighbor_dates
+        self.assertEqual(remaining, tuple(ordered[len(days):]))
+        self.assertEqual(self.cycle_days()[:len(remaining)], list(remaining))
+
+    def test_shared_frontier_queries_once_and_rotates_holes_without_starving_normal_dates(self):
+        self.enable_movies()
+        self.show(16, self.avengers)
+        for movie in (self.avengers, self.dune):
+            self.show(25, movie)
+        self.cycle_days()
+        seen, gaps = set(), set()
+        for _ in range(7):
+            self.boot()
+            plan = self.w._plan_scan(self.today)
+            self.assertEqual(plan.core_dates, (self.dec(26),))
+            self.assertEqual(len(plan.gap_assignments), 2)
+            self.assertEqual(set(n for n, _ in plan.gap_assignments), {self.avengers, self.dune})
+            days = self.cycle_days()
+            self.assertEqual(days[:3], list(plan.priority_dates))
+            gaps.update(plan.priority_dates[1:])
+            seen.update(days)
+        self.assertTrue({self.dec(d) for d in (17, 18, 19, 20, 21, 22, 23, 24)} <= gaps)
+        self.assertEqual(seen, set(self.cfg.target_dates(today=self.today)))
+        self.w.state.note_open_showing(self.avengers, str(self.dec(30)))
+        self.assertEqual(self.w._plan_scan(self.today).core_dates, (self.dec(26),))
 
     def test_pins_every_minute_and_stale_dates_fill_idle_time_without_bursts(self):
         window = set(self.cfg.target_dates(today=self.today))
