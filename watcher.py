@@ -641,6 +641,7 @@ class Config:
     multi_movie_enabled: bool = False
     # Opt-in compatibility for installations that explicitly require a film picker.
     movie_selection_required: bool = False
+    movie_selection_optional: bool = True
     # Zero retains legacy combined scans. Positive values enable schedule-first
     # polling and a separate minimum interval for each showing's seat work.
     seat_poll_interval_seconds: int = 0
@@ -650,8 +651,16 @@ class Config:
     monthly_follow_movies: tuple[str, ...] = ()
 
     @property
-    def all_imax_movies(self) -> bool:
+    def sitewide_rotation(self) -> bool:
         return self.multi_movie_enabled and not self.movie_selection_required
+
+    @property
+    def optional_movie_picker(self) -> bool:
+        return self.sitewide_rotation and self.movie_selection_optional
+
+    @property
+    def all_imax_movies(self) -> bool:
+        return self.sitewide_rotation and not self.movie_selection_optional
 
     @classmethod
     def from_env_file(
@@ -806,6 +815,7 @@ class Config:
             movie_label=value("MOVIE_LABEL", "오디세이"),
             multi_movie_enabled=_parse_bool(value("MULTI_MOVIE_ENABLED", "false"), name="MULTI_MOVIE_ENABLED"),
             movie_selection_required=_parse_bool(value("MOVIE_SELECTION_REQUIRED", "false"), name="MOVIE_SELECTION_REQUIRED"),
+            movie_selection_optional=_parse_bool(value("MOVIE_SELECTION_OPTIONAL", "true"), name="MOVIE_SELECTION_OPTIONAL"),
             rtctl_scope_code=value("CGV_RTCTL_SCOPE_CODE", "08"),
             dynamic_date_window=dynamic_date_window,
             target_window_days=target_window_days,
@@ -2832,10 +2842,6 @@ class StateStore(MovieStateMixin):
                 return True
             return minimum <= seats_available
 
-        def wants_this_date(chat_id: str) -> bool:
-            return (self.wants_movie(chat_id, movie_no)
-                    and self.wants_show_date(chat_id, show_date))
-
         if category in {ALERT_NOTICE, "movie"}:
             return self.subscriber_ids()
         if category == ALERT_SYSTEM:
@@ -2870,9 +2876,14 @@ class StateStore(MovieStateMixin):
             return tuple(
                 str(chat_id)
                 for chat_id in self.data["subscribers"]
-                if category in ALERT_MODES[self.alert_mode(chat_id)]
-                and wants_this_date(chat_id)
+                if self.wants_show_alert(chat_id, category, movie_no, show_date)
             )
+
+    def wants_show_alert(self, chat_id, category, movie_no, show_date):
+        return (self.is_subscribed(chat_id)
+                and category in ALERT_MODES[self.alert_mode(chat_id)]
+                and self.wants_movie(chat_id, movie_no)
+                and self.wants_show_date(chat_id, show_date))
 
     def _wants_seat_show(self, chat_id, movie_no, show_date, show_time) -> bool:
         return (ALERT_SEATS in ALERT_MODES[self.alert_mode(chat_id)]
@@ -2924,8 +2935,8 @@ class StateStore(MovieStateMixin):
                 "seat_selection": SEAT_SELECTION_SWEET if self.sweet_only else DEFAULT_SEAT_SELECTION,
                 "min_seats": MIN_SEATS_DEFAULT,
             }
-            # Missing movies means the legacy default. Explicitly empty means
-            # the new subscriber has not chosen any films yet. Set it under
+            # Missing and explicitly empty both mean unrestricted in optional mode.
+            # Keep their legacy distinction on disk. Set initial choices under
             # the same lock as registration, before the scanner can see them.
             if initial_movies is not None:
                 self.data["subscribers"][key]["movies"] = list(initial_movies)
@@ -3580,6 +3591,7 @@ class Watcher(MovieWatcherMixin):
         self.state.load()
         self.state.configure_movies(config.movie_no, config.movie_label)
         self.state.all_imax_movies = config.all_imax_movies
+        self.state.optional_movie_picker = config.optional_movie_picker
         self.state.configure_opening_watch(config)
         # Validate a persisted wait before any sender can start (fail closed).
         self.state.telegram_send_retry_at()
@@ -4150,7 +4162,7 @@ class Watcher(MovieWatcherMixin):
             return ScanPlan(dates=tuple(window), full_scan=True)
 
         if self.config.scan_mode == SCAN_MODE_MONTHLY:
-            if self.config.all_imax_movies:
+            if self.config.sitewide_rotation:
                 # Always pin the exact dates (even after one opens). The remaining
                 # dates form ONE persistent ring, independent of films and seats.
                 pins = tuple(d for d in window if d in (
@@ -4699,7 +4711,8 @@ class Watcher(MovieWatcherMixin):
             category = record["category"]
             # A previous release may have queued a picker prompt just before
             # the switch. Keep real opening/seat deliveries and their dedup keys.
-            if self.config.all_imax_movies and (category == "movie" or category in MOVIE_SELECTION_DELIVERIES):
+            if ((self.config.sitewide_rotation and category == "movie")
+                    or (self.config.all_imax_movies and category in MOVIE_SELECTION_DELIVERIES)):
                 changed = self.state.remove_pending_delivery(key) or changed
                 continue
             if self.config.seat_alert_sweet_only and category in {ALERT_SEATS, ALERT_SEATS_UNCLASSIFIED}:
@@ -4712,7 +4725,20 @@ class Watcher(MovieWatcherMixin):
                 continue
             # ALERT_SYSTEM has no subscribers by design — it is addressed to
             # the operator — so ask the same source the original send used.
-            eligible = {chat_id} if category == ALERT_REPLY else set(
+            if category == ALERT_OPEN:
+                # One queued entry already identifies one chat. Don't rescan the entire
+                # subscriber list per recipient when checking their current choices.
+                if not self.state.wants_show_alert(chat_id, category, record.get("movie_no") or self.config.movie_no, record.get("show_date")):
+                    changed = self.state.remove_pending_delivery(key) or changed
+                    continue
+            elif category == ALERT_REPLY:
+                pass
+            elif category in MOVIE_SELECTION_DELIVERIES:
+                if (not self.state.is_subscribed(chat_id) or (category == "movie_summary"
+                        and record.get("movie_no") not in self.state.selected_movies(chat_id))):
+                    changed = self.state.remove_pending_delivery(key) or changed
+                    continue
+            elif chat_id not in (
                 self._operator_recipients()
                 if category == ALERT_SYSTEM
                 else self.state.subscriber_ids_for(
@@ -4722,12 +4748,7 @@ class Watcher(MovieWatcherMixin):
                     show_time=record.get("show_time"),
                     movie_no=record.get("movie_no") or (self.config.movie_no if category in {ALERT_OPEN, ALERT_SEATS, ALERT_SEATS_SWEET, ALERT_SEATS_UNCLASSIFIED} else None),
                 )
-            )
-            if category == "movie_summary":
-                eligible = {chat_id} if self.state.is_subscribed(chat_id) and self.state.wants_movie(chat_id, record.get("movie_no")) else set()
-            elif category == "movie_welcome":
-                eligible = {chat_id} if self.state.is_subscribed(chat_id) else set()
-            if chat_id not in eligible:
+            ):
                 changed = self.state.remove_pending_delivery(key) or changed
                 continue
             if category in MOVIE_SELECTION_DELIVERIES and summary_heads.get(chat_id) != key:
@@ -4749,6 +4770,8 @@ class Watcher(MovieWatcherMixin):
                 with self.state._lock:
                     if (key not in self.state.data["pending_deliveries"]
                             or not self.state.is_subscribed(chat_id)
+                            or (record["category"] == ALERT_OPEN and not self.state.wants_show_alert(
+                                chat_id, ALERT_OPEN, record.get("movie_no") or self.config.movie_no, record.get("show_date")))
                             or not self.state.wants_movie(chat_id, record.get("movie_no") or self.config.movie_no)):
                         return key, chat_id, None
             try:
@@ -4858,7 +4881,8 @@ class Watcher(MovieWatcherMixin):
             title = " ".join(str(movie["title"]).split())
             lines.append(f"• {title} ({movie['movie_no']}) — {movie['count']}명")
         if not self.config.all_imax_movies:
-            lines.append(f"• 선택한 영화 없음 — {stats['no_movie_selected']}명")
+            label = "전체 영화 (선택 제한 없음)" if self.config.optional_movie_picker else "선택한 영화 없음"
+            lines.append(f"• {label} — {stats['no_movie_selected']}명")
             lines.append("※ 복수 선택은 영화마다 집계되어 합계가 전체 구독자 수보다 클 수 있습니다.")
         lines.append("※ 그룹·채널은 구성원 수가 아닌 구독 채팅 1개로 집계합니다.")
 
@@ -6037,7 +6061,7 @@ class Watcher(MovieWatcherMixin):
                 tally.bookable_movies[label] = tally.bookable_movies.get(label, 0) + 1
             if self.config.multi_movie_enabled and not self.dry_run:
                 self._observe_movies(show_date, sessions)
-            if self.config.multi_movie_enabled and not self.config.all_imax_movies and not self.dry_run:
+            if self.config.multi_movie_enabled and not self.config.sitewide_rotation and not self.dry_run:
                 watched = []
                 for session in sessions:
                     if self.state.anyone_wants_movie(session.movie_no):
@@ -6707,7 +6731,7 @@ class Watcher(MovieWatcherMixin):
         today = self.config.local_today()
         monthly = self.config.scan_mode == SCAN_MODE_MONTHLY
         plan = self._plan_scan(today)
-        if self.config.multi_movie_enabled and not self.config.all_imax_movies and not self.state.movie_catalog_ready():
+        if self.config.multi_movie_enabled and not self.config.sitewide_rotation and not self.state.movie_catalog_ready():
             window = self.config.target_dates(today=today, frontier=self.state.frontier_date)
             plan = ScanPlan(dates=plan.priority_dates + tuple(d for d in window if d not in plan.priority_dates),
                             full_scan=True, priority_dates=plan.priority_dates, movie_targets=plan.movie_targets)
@@ -6830,7 +6854,7 @@ class Watcher(MovieWatcherMixin):
         self._cycle_index += 1
         if (self.config.multi_movie_enabled and not self.dry_run
                 and not self.state.movie_catalog_ready()
-                and (plan.full_scan or (self.config.all_imax_movies and all(
+                and (plan.full_scan or (self.config.sitewide_rotation and all(
                     day.isoformat() in self.state.data.get("movie_sessions", {})
                     for day in self.config.target_dates(today=today, frontier=self.state.frontier_date))))
                 and not errors and tally.successful_dates == len(dates)):
@@ -7182,6 +7206,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     if config.all_imax_movies:
         logger.info("전체 영화 알림: 영화 선택 없이 IMAX 신규 회차·취소표, 알림 종류와 필터는 유지")
+    elif config.optional_movie_picker:
+        logger.info("영화 선택: /movies 활성화, 미선택 시 전체 영화 · 선택 시 해당 영화만 발송. 극장 일정 조회 순서는 유지")
     elif config.multi_movie_enabled:
         logger.info("다중 영화 운영: 극장별 일정 조회, IMAX만 추출, /movies 영화 선택 활성화 (최초 목록 %s)",
                     "완료" if watcher.state.movie_catalog_ready() else "수집 중")

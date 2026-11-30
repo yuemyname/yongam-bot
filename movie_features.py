@@ -15,6 +15,12 @@ def choose(lang, ko, en):
     return en if lang == "en" else ko
 
 
+def optional_movie_rule(lang):
+    return choose(lang,
+        "영화를 고르면 선택한 영화만 알려드려요. 아무것도 고르지 않거나 마지막 선택을 해제하면 모든 용산 IMAX 영화가 대상이에요.",
+        "Choose one or more films to receive alerts only for those films. With no films selected (including after removing the last one), all Yongsan IMAX films are covered.")
+
+
 def _movie_summary_chunks(header, blocks, limit=4000):
     """Keep dates together, except for a date exceeding Telegram's limit.
 
@@ -50,6 +56,7 @@ def _movie_summary_chunks(header, blocks, limit=4000):
 
 class MovieStateMixin:
     all_imax_movies = False
+    optional_movie_picker = False
     def configure_movies(self, movie_no, movie_label):
         with self._lock:
             self.default_movie_no = movie_no
@@ -132,13 +139,19 @@ class MovieStateMixin:
             record = self.data["subscribers"].get(str(chat_id), {})
             selected = record.get("movies")
             if selected is None:
-                return (getattr(self, "default_movie_no", "30001323"),)
+                return () if self.optional_movie_picker else (getattr(self, "default_movie_no", "30001323"),)
             if not isinstance(selected, list):
                 return ()  # Corrupt preferences must not broaden subscriptions.
             return tuple(x for x in selected if isinstance(x, str) and re.fullmatch(r"[0-9]{1,20}", x))
 
     def wants_movie(self, chat_id, movie_no):
-        return self.all_imax_movies or not movie_no or movie_no in self.selected_movies(chat_id)
+        if self.all_imax_movies or not movie_no:
+            return True
+        with self._lock:
+            record = self.data["subscribers"].get(str(chat_id))
+            if self.optional_movie_picker and isinstance(record, dict) and record.get("movies", []) == []:
+                return True
+            return movie_no in self.selected_movies(chat_id)
 
     def anyone_wants_movie(self, movie_no):
         return any(self.wants_movie(c, movie_no) for c in self.subscriber_ids())
@@ -164,6 +177,7 @@ class MovieStateMixin:
                 for key, delivery in list(pending.items()):
                     if (delivery.get("chat_id") == str(chat_id)
                             and delivery.get("category") in {"open", "seats", "seats_sweet", "seats_unclassified", "movie_summary"}
+                            and (delivery.get("category") == "movie_summary" or selected or not self.optional_movie_picker)
                             and (delivery.get("movie_no") or self.default_movie_no) == movie_no):
                         del pending[key]
             return True
@@ -207,7 +221,7 @@ class MovieWatcherMixin:
                 fresh = number not in catalog
                 record = catalog.setdefault(number, {"first_seen": now})
                 record.update(title=session.movie_label, last_seen=now)
-                if fresh and not self.config.all_imax_movies and self.state.movie_catalog_ready():
+                if fresh and not self.config.sitewide_rotation and self.state.movie_catalog_ready():
                     for chat_id in self.state.rotate_broadcast_recipients("movie", self.state.subscriber_ids()):
                         lang = self.state.language(chat_id)
                         text = choose(lang,
@@ -238,9 +252,14 @@ class MovieWatcherMixin:
         if nav:
             keyboard.append(nav)
         titles = ", ".join(catalog.get(n, {}).get("title", n) for n in sorted(selected)) or choose(lang, "없음", "None")
+        if self.config.optional_movie_picker and not selected:
+            titles = choose(lang, "용산 IMAX 모든 영화", "All Yongsan IMAX films")
         text = choose(lang,
-            f"🎬 알림 받을 영화 선택 ({page+1}/{max(1,(len(movies)+7)//8)})\n✅ 선택됨 · 버튼을 눌러 추가/해제 (복수 선택)\n\n현재: {titles}\n\n새 영화는 발견 알림만 보내며 자동 선택되지 않습니다. 신규 오픈·잔여좌석 알림은 선택한 영화만 받습니다.\n목록은 조회 범위에서 한 번 이상 확인한 영화이며, 현재 상영 여부는 선택 후 안내를 확인하세요.",
-            f"🎬 Choose movies ({page+1}/{max(1,(len(movies)+7)//8)})\n✅ Selected · Tap to add/remove (multiple allowed)\n\nCurrent: {titles}\n\nNew discoveries are announced but not selected automatically. Opening/seat alerts only cover selected movies.\nThe catalog includes previously observed movies. Select one to see cached upcoming showings.")
+            f"🎬 알림 받을 영화 선택 ({page+1}/{max(1,(len(movies)+7)//8)})\n✅ 선택됨 · 버튼을 눌러 추가/해제 (복수 선택)\n\n현재: {titles}",
+            f"🎬 Choose movies ({page+1}/{max(1,(len(movies)+7)//8)})\n✅ Selected · Tap to add/remove (multiple allowed)\n\nCurrent: {titles}")
+        text += "\n\n" + (optional_movie_rule(lang) if self.config.optional_movie_picker else choose(lang,
+            "새 영화는 발견 알림만 보내며 자동 선택되지 않습니다. 신규 오픈·잔여좌석 알림은 선택한 영화만 받습니다.\n목록은 조회 범위에서 한 번 이상 확인한 영화이며, 현재 상영 여부는 선택 후 안내를 확인하세요.",
+            "New discoveries are announced but not selected automatically. Opening/seat alerts only cover selected movies.\nThe catalog includes previously observed movies. Select one to see cached upcoming showings."))
         if not self.state.movie_catalog_ready():
             text += choose(lang, "\n⏳ 최초 영화 목록 수집 중입니다.", "\n⏳ Building the initial catalog.")
         return text[:3500], {"inline_keyboard": keyboard}
@@ -275,21 +294,29 @@ class MovieWatcherMixin:
         """Open the cached movie picker without changing existing preferences."""
         lang = self.state.language(chat_id)
         if chat_type != "private":
+            if self.config.optional_movie_picker:
+                return self._public_reply("/status", chat_id, "") + choose(lang,
+                    "\n\n영화 선택 버튼은 봇과의 개인 채팅에서 사용할 수 있어요.",
+                    "\n\nThe movie picker is available in private chats with the bot."), None
             return self._public_reply("/status", chat_id, "") + choose(lang,
                 "\n\n영화 선택은 봇과의 개인 채팅에서만 가능합니다. 개인 채팅에서 /start 를 보내주세요. 이 채팅에 영화가 자동 선택되지는 않습니다.",
                 "\n\nMovie selection is available only in a private chat with the bot. Send /start there. No movie is automatically selected for this chat."), None
         intro = choose(lang,
             "✅ 용산 IMAX 알림 구독 중\n",
             "✅ Subscribed to Yongsan IMAX alerts\n")
-        intro += choose(lang,
-            "기존 영화 선택과 알림 설정은 유지했습니다. 아래에서 영화를 추가·해제할 수 있어요.\n\n",
-            "Your movie choices and alert settings are unchanged. Add or remove movies below.\n\n") if self.state.selected_movies(chat_id) else choose(lang,
-            "영화는 자동 선택되지 않습니다. 아래에서 원하는 영화를 하나 이상 선택해주세요.\n선택 전에는 영화별 신규 오픈·잔여좌석 알림을 받지 않습니다.\n\n",
-            "No movie is selected automatically. Choose at least one movie below to receive its opening and seat alerts.\n\n")
+        if not self.config.optional_movie_picker:
+            intro += choose(lang,
+                "기존 영화 선택과 알림 설정은 유지했습니다. 아래에서 영화를 추가·해제할 수 있어요.\n\n",
+                "Your movie choices and alert settings are unchanged. Add or remove movies below.\n\n") if self.state.selected_movies(chat_id) else choose(lang,
+                "영화는 자동 선택되지 않습니다. 아래에서 원하는 영화를 하나 이상 선택해주세요.\n선택 전에는 영화별 신규 오픈·잔여좌석 알림을 받지 않습니다.\n\n",
+                "No movie is selected automatically. Choose at least one movie below to receive its opening and seat alerts.\n\n")
         mode = self.state.alert_mode(chat_id)
         mode_labels = {"open": ("신규 오픈만", "Openings only"),
                        "all": ("신규 오픈 + 잔여좌석", "Openings + seats"),
                        "seats": ("잔여좌석만", "Seats only")}
+        if self.config.optional_movie_picker and self.config.open_only_mode:
+            mode_labels["all"] = mode_labels["open"]
+            mode_labels["seats"] = ("받지 않음 (취소표 중단)", "Off (seat alerts disabled)")
         intro += choose(lang, f"🔔 알림 종류: {mode_labels[mode][0]}\n\n",
                         f"🔔 Alerts: {mode_labels[mode][1]}\n\n")
         menu, markup = self._movie_menu(chat_id)
@@ -415,7 +442,22 @@ class MovieWatcherMixin:
             picker_link = "" if all_films else choose(lang, "/movies — 영화 선택\n", "/movies — Choose movies\n")
             scope_note = choose(lang, "신규 오픈은 알림 종류·요일만 적용합니다. 날짜·시간·좌석 조건은 취소표에만 적용합니다.", "Opening alerts use mode and show days only. Date, time and seat filters apply only to seat alerts.") if all_films else choose(lang, "새 영화는 발견 안내만 보내며 자동 구독되지 않습니다. 신규 오픈은 선택 영화·알림 종류·요일만 적용하고 좌석·날짜·시간 제한은 무시합니다.", "New movies are announced, not automatically selected. Opening alerts use movie, mode and weekday settings only; seat/date/time restrictions do not apply.")
             mode = self.state.alert_mode(chat_id)
+            if self.config.optional_movie_picker:
+                if not self.state.selected_movies(chat_id):
+                    movie_line = choose(lang, "용산 IMAX 모든 영화", "All Yongsan IMAX films")
+                scope_note = optional_movie_rule(lang)
             days = self.state.show_day_selection(chat_id)
+            if self.config.optional_movie_picker and self.config.open_only_mode:
+                enabled = mode != "seats"
+                text = choose(lang,
+                    f"✅ 용산 IMAX 알림 구독 중\n🎬 알림 대상: {movie_line}\n신규 오픈 알림: {'받음' if enabled else '받지 않음'}\n상영 요일: {'토·일' if days == 'weekend' else '모든 요일'}",
+                    f"✅ Subscribed to Yongsan IMAX alerts\n🎬 Movies: {movie_line}\nOpening alerts: {'On' if enabled else 'Off'}\nShow days: {'Sat/Sun' if days == 'weekend' else 'Every day'}")
+                text += "\n\n" + picker_link + choose(lang, "/day — 요일 설정\n/language — 한국어 / English\n/stop — 해지",
+                                                        "/day — Show days\n/language — 한국어 / English\n/stop — Unsubscribe")
+                text += "\n\n" + _public_service_notes(lang, self.config)
+                if any((self.cgv_recovery_status_text(), self.seat_api_status_text(), self.telegram_send_status_text())):
+                    text += choose(lang, "\n⚠️ 조회 또는 발송에 대기/중단 상태가 있습니다.", "\n⚠️ Lookups or delivery are paused/delayed.")
+                return text
             dates = self.state.seat_date_range(chat_id)
             times = self.state.seat_time_range(chat_id)
             date_label = (dates[0] + " ~ " + (dates[1] or choose(lang, "이후", "onward"))) if dates else choose(lang, "제한 없음", "Any date")
@@ -544,6 +586,8 @@ def public_welcome(lang, config):
     if config.all_imax_movies:
         settings = choose(lang, "영화 선택 없이 모든 용산 IMAX 영화가 대상이에요. /day — 상영 요일 선택",
                           "All Yongsan IMAX films are covered automatically. /day — Choose show days")
+    elif config.optional_movie_picker:
+        settings += "\n" + optional_movie_rule(lang)
     if not config.open_only_mode:
         settings += choose(lang,
             "\n/date · /time — 잔여좌석 알림의 날짜·시간 설정\n/seat — 좌석 구역 확인\n/count — 최소 좌석 수 선택",
@@ -575,6 +619,9 @@ def public_guide(lang, config):
     if config.all_imax_movies:
         movies = choose(lang, "2. 영화 선택 없이 모든 용산 IMAX 회차가 알림 대상입니다.",
                         "2. Every Yongsan IMAX film is included automatically.")
+    elif config.optional_movie_picker:
+        movies = choose(lang, "2. /movies — 알림 받을 영화 선택 (선택 사항). ",
+                        "2. /movies — Optionally choose which films to follow. ") + optional_movie_rule(lang)
     default_mode_note = choose(lang,
         "신규 구독은 '신규 오픈만'으로 시작합니다.",
         "New subscriptions default to openings only.")

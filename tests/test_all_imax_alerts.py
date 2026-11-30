@@ -1,4 +1,4 @@
-"""Default production policy: film-independent alerts and bounded month coverage."""
+"""Compatibility mode with the picker disabled, and bounded month coverage."""
 import dataclasses
 import datetime as dt
 import logging
@@ -22,7 +22,7 @@ class AllImaxTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.cfg = dataclasses.replace(make_config(Path(temp.name)), multi_movie_enabled=True,
+        self.cfg = dataclasses.replace(make_config(Path(temp.name)), multi_movie_enabled=True, movie_selection_optional=False,
             subscriptions_enabled=True, dynamic_date_window=True, scan_mode="monthly",
             monthly_priority_date=self.pins[0], monthly_priority_from=self.pins[1],
             seat_alert_sweet_only=True, seat_poll_interval_seconds=120, poll_interval_seconds=60)
