@@ -79,11 +79,11 @@ class FillIdleTests(unittest.TestCase):
         self.show(16, self.dune)
         self.show(16, self.avengers, siteNo="0001")
         self.show(16, self.avengers, scnsNm="1관", movkndDsplNm="2D", scnsNo="001")
-        for d in (18, 19):
-            self.show(d, self.avengers)
         self.show(20, self.dune)
         self.assertEqual(self.cycle_days()[:2], list(self.pins))
         self.assertFalse(self.w.state.opening_progress()[0])
+        for d in (18, 19):
+            self.show(d, self.avengers)
         self.show(16, self.avengers)
         expected = [16, 21, 17, 22, 18, 23, 19, 24, 20, 25]
         days = self.cycle_days()
@@ -103,7 +103,7 @@ class FillIdleTests(unittest.TestCase):
         self.boot()
         self.assertEqual(self.w._plan_scan(self.today).neighbor_dates,
                          tuple(self.dec(d) for d in (22, 18, 23, 19, 24, 20, 25)))
-        self.assertEqual(self.cycle_days()[0], self.dec(22))
+        self.assertEqual(self.cycle_days()[:3], [self.dec(d) for d in (17, 21, 22)])
         self.assertEqual(self.w._plan_scan(self.today).opening_phase, "next")
 
     def test_oneoff_errors_get_another_pass_without_stalling_transition_forever(self):
@@ -130,7 +130,46 @@ class FillIdleTests(unittest.TestCase):
         self.boot()
         remaining = self.w._plan_scan(self.today).neighbor_dates
         self.assertEqual(remaining, tuple(ordered[len(days):]))
-        self.assertEqual(self.cycle_days()[:len(remaining)], list(remaining))
+        days = self.cycle_days()
+        self.assertEqual(days[:2], [self.dec(17), self.dec(21)])
+        self.assertEqual(days[2:], list(remaining[:len(days)-2]))
+        self.assertNotIn(remaining[0], self.w._plan_scan(self.today).neighbor_dates)
+
+    def test_dune_advances_without_avengers_and_survives_restart(self):
+        self.enable_movies()
+        self.assertEqual(self.w._plan_scan(self.today).core_dates, self.pins)
+        for d in (20, 21, 23):
+            self.show(d, self.dune)
+        self.assertEqual(self.cycle_days()[:2], list(self.pins))
+        self.rows.clear()
+        self.boot()
+        self.assertFalse(self.w.state.opening_progress()[0])
+        self.assertEqual(self.cycle_days()[:3], [self.dec(d) for d in (16, 24, 22)])
+        self.show(16, self.avengers)
+        self.assertEqual(self.cycle_days()[:3], [self.dec(d) for d in (16, 24, 21)])
+        self.assertEqual(self.cycle_days()[:2], [self.dec(17), self.dec(24)])
+
+    def test_avengers_out_of_order_opening_advances_even_if_pin_has_not_opened(self):
+        self.enable_movies()
+        self.show(18, self.avengers)
+        self.cycle_days()
+        self.assertFalse(self.w.state.opening_progress()[0])
+        self.show(16, self.avengers)  # discovered from a gap, not by the leading probe
+        days = self.cycle_days()
+        self.assertEqual(days[:5], [self.dec(d) for d in (19, 21, 16, 17, 22)])
+        self.assertTrue(self.w.state.opening_progress()[0])
+        self.assertEqual(self.w._plan_scan(self.today).opening_phase, "next")
+
+    def test_shared_next_day_before_trigger_is_requested_once(self):
+        self.enable_movies()
+        for movie in (self.dune, self.avengers):
+            self.show(20, movie)
+        self.cycle_days()
+        self.assertFalse(self.w.state.opening_progress()[0])
+        self.assertEqual(self.w._plan_scan(self.today).core_dates, (self.dec(21),))
+        self.show(21, self.dune)
+        self.assertEqual(self.cycle_days()[0], self.dec(21))
+        self.assertEqual(self.cycle_days()[:2], [self.dec(21), self.dec(22)])
 
     def test_shared_frontier_queries_once_and_rotates_holes_without_starving_normal_dates(self):
         self.enable_movies()

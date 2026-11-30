@@ -4226,7 +4226,7 @@ class Watcher(MovieWatcherMixin):
                         movie_targets=targets, priority_dates=priority, priority_rotation=page,
                         seat_rotation=seats, monthly_rotation=sweep)
 
-    def _plan_continuous_openings(self, window) -> ScanPlan:
+    def _plan_continuous_openings(self, window, *, cycle_core=None) -> ScanPlan:
         targets = self.config.opening_targets()
         def plan(phase, core, extra=(), *, neighbors=(), gaps=()):
             priority = tuple(dict.fromkeys(day for day in (*core, *extra) if day in window))
@@ -4236,15 +4236,19 @@ class Watcher(MovieWatcherMixin):
                             core_dates=tuple(day for day in priority if day in core),
                             neighbor_dates=tuple(neighbors), gap_assignments=tuple(gaps))
 
-        opened, latest = self.state.opening_progress()
-        if len(targets) != 2 or not opened:
-            return plan("anchors" if len(targets) == 2 else "",
-                        (self.config.monthly_priority_date, self.config.monthly_priority_from))
+        if len(targets) != 2:
+            return plan("", (self.config.monthly_priority_date, self.config.monthly_priority_from))
 
+        opened, latest = self.state.opening_progress()
+        step = dt.timedelta(days=1)
+        # Only the one-time neighbor sweep depends on the exact trigger. Each
+        # movie's high-water mark advances independently, even before that sweep.
+        # Freeze both leading dates for this tick when splicing in the sweep.
+        core = cycle_core if cycle_core is not None else tuple(
+            latest[number] + step if number in latest else anchor for number, anchor in targets)
         (_, first), (_, second) = targets
         complete, checked, cursors = self.state.opening_scan_checkpoint()
-        step = dt.timedelta(days=1)
-        if not complete:
+        if opened and not complete:
             # The triggering date is already confirmed. Check the other anchor, then
             # alternate offsets from the ORIGINAL anchors, not newly discovered maxima.
             batch = [second] + [anchor + offset * step for offset in range(1, 5)
@@ -4252,15 +4256,12 @@ class Watcher(MovieWatcherMixin):
             pending = tuple(day for day in dict.fromkeys(batch) if day != first and day in window
                             and day.isoformat() not in checked)
             if pending:
-                return plan("neighbors", (second,) if second in pending else (), pending, neighbors=pending)
+                return plan("neighbors", core, pending, neighbors=pending)
 
         known = self.state.observed_movie_dates()
-        core, rings = [], {}
+        rings = {}
         for number, anchor in targets:
             last = latest.get(number)
-            candidate = max(anchor, last + step) if last else anchor
-            if candidate in window:
-                core.append(candidate)
             missing = [d for d in window if last and anchor <= d < last
                        and d.isoformat() not in known.get(number, ())]
             cursor = cursors.get(number, "")
@@ -4279,7 +4280,7 @@ class Watcher(MovieWatcherMixin):
                         break
             if len(gaps) == 2:
                 break
-        return plan("next", core, [d for _, d in gaps], gaps=gaps)
+        return plan("next" if opened else "independent", core, [d for _, d in gaps], gaps=gaps)
 
     def _plan_scan(self, today: dt.date) -> ScanPlan:
         """Choose the dates to request this cycle.
@@ -6907,7 +6908,7 @@ class Watcher(MovieWatcherMixin):
         finish_by = next_tick - self._cgv_spacing() - 0.25
         attempted = []
         queue = iter(plan.dates)
-        for_initial_trigger = plan.opening_phase == "anchors"
+        for_initial_trigger = plan.opening_phase == "independent"
         while (day := next(queue, None)) is not None:
             if tally.rate_limited:
                 break
@@ -6930,12 +6931,21 @@ class Watcher(MovieWatcherMixin):
                     self._flush_state(tally)  # resume the one-off sweep after interruption
             if for_initial_trigger and day == self.config.monthly_priority_date and self.state.opening_progress()[0]:
                 for_initial_trigger = False
-                after = self._plan_continuous_openings(sorted(plan.dates))
-                priority = tuple(dict.fromkeys((*attempted, *after.priority_dates)))
-                rest = tuple(d for d in after.monthly_rotation if d not in priority)
-                plan = dataclasses.replace(after, dates=priority + rest, priority_dates=priority,
-                                           monthly_rotation=rest)
-                queue = (d for d in plan.dates if d not in attempted)
+                after = self._plan_continuous_openings(sorted(plan.dates), cycle_core=plan.core_dates)
+                # The trigger can itself turn up in a gap after both leading
+                # dates. Reuse successful site schedules from earlier this tick.
+                for previous in attempted:
+                    if previous in after.neighbor_dates and previous not in errors:
+                        self.state.mark_opening_scan_step(previous, neighbors=after.neighbor_dates)
+                        tally.dirty = True
+                self._flush_state(tally)
+                remaining = tuple(d for d in after.dates if d not in attempted)
+                order = (*attempted, *remaining)
+                priority = tuple(d for d in attempted if d in plan.priority_dates) + tuple(
+                    d for d in remaining if d in after.priority_dates)
+                plan = dataclasses.replace(after, dates=order, priority_dates=priority,
+                                           monthly_rotation=tuple(d for d in order if d not in priority))
+                queue = iter(remaining)
                 self.logger.info("지정 영화 첫 오픈: 같은 주기 우선 조회로 전환 (%s)",
                                  ", ".join(str(d) for d in after.priority_dates))
         return attempted, plan
@@ -7001,9 +7011,12 @@ class Watcher(MovieWatcherMixin):
             frontier.isoformat() if (frontier := self.state.frontier_date) else "미관측",
         )
         if self.config.continuous_opening_scan:
+            if plan.opening_phase:
+                self.logger.info("영화별 다음 상영일 먼저 조회: %s",
+                                 " → ".join(map(str, plan.core_dates)) or "감시 범위 내 대상 없음")
             dates, plan = self._scan_until_next_pin(plan, errors, tally, cycle_started + self.config.poll_interval_seconds)
             if plan.opening_phase:
-                phase = {"anchors": "첫 오픈 대기", "neighbors": "첫 오픈 주변 날짜", "next": "영화별 다음 날·빈 날짜"}
+                phase = {"independent": "영화별 독립 감시", "neighbors": "첫 오픈 주변 날짜", "next": "영화별 다음 날·빈 날짜"}
                 self.logger.info("영화 우선 감시: %s | 우선 시도 순서: %s", phase[plan.opening_phase],
                                  ", ".join(str(d) for d in dates if d in plan.priority_dates) or "-")
             self.logger.info("월간 연속 조회: 우선 %d일, 일반 %d일 시도, %d일 이월, 경과 %.1f초",
