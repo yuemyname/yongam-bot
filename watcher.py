@@ -2584,6 +2584,7 @@ class StateStore(MovieStateMixin):
         movie_no: str | None = None, reply_markup: dict | None = None,
         priority_recipient: str | None = None,
         explicit_movie_only: bool = False,
+        doomsday_debut: bool = False,
     ) -> int:
         """Save the rotated outbox and its cursor together before sending."""
 
@@ -2599,6 +2600,7 @@ class StateStore(MovieStateMixin):
                     show_time=show_time, seats_available=seats_available,
                     movie_no=movie_no, reply_markup=reply_markup,
                     explicit_movie_only=explicit_movie_only,
+                    doomsday_debut=doomsday_debut,
                 ):
                     added += 1
                     if first_added is None and chat_id != priority_recipient:
@@ -2622,6 +2624,7 @@ class StateStore(MovieStateMixin):
         movie_no: str | None = None,
         reply_markup: dict | None = None,
         explicit_movie_only: bool = False,
+        doomsday_debut: bool = False,
     ) -> bool:
         """Persist one Telegram delivery without duplicating the outbox."""
 
@@ -2655,6 +2658,8 @@ class StateStore(MovieStateMixin):
             }
             if explicit_movie_only:
                 bucket[key]["explicit_movie_only"] = True
+            if doomsday_debut:
+                bucket[key]["doomsday_debut"] = True
             if retry_at and retry_at > now:
                 bucket[key]["expires_at"] = expires_at.isoformat()
             return True
@@ -2820,6 +2825,8 @@ class StateStore(MovieStateMixin):
                     show_date = raw.get("show_date")
                     if raw.get("explicit_movie_only") is True:
                         copied["explicit_movie_only"] = True
+                    if raw.get("doomsday_debut") is True:
+                        copied["doomsday_debut"] = True
                     if isinstance(show_date, str) and show_date:
                         copied["show_date"] = show_date
                     show_time = raw.get("show_time")
@@ -2988,11 +2995,13 @@ class StateStore(MovieStateMixin):
                 if self.wants_show_alert(chat_id, category, movie_no, show_date)
             )
 
-    def wants_show_alert(self, chat_id, category, movie_no, show_date, *, explicit_movie_only=False):
+    def wants_show_alert(self, chat_id, category, movie_no, show_date, *, explicit_movie_only=False,
+                         doomsday_debut=False):
+        bypass_movie = doomsday_debut and category == ALERT_OPEN and movie_no == DOOMSDAY_MOVIE_NO
         return (self.is_subscribed(chat_id)
                 and category in ALERT_MODES[self.alert_mode(chat_id)]
-                and (not explicit_movie_only or movie_no in self.selected_movies(chat_id))
-                and self.wants_movie(chat_id, movie_no)
+                and (bypass_movie or (self.wants_movie(chat_id, movie_no)
+                     and (not explicit_movie_only or movie_no in self.selected_movies(chat_id))))
                 and self.wants_show_date(chat_id, show_date))
 
     def _wants_seat_show(self, chat_id, movie_no, show_date, show_time) -> bool:
@@ -3714,6 +3723,7 @@ class Watcher(MovieWatcherMixin):
         self.state.optional_movie_picker = config.optional_movie_picker
         self.state.doomsday_regular = config.doomsday_regular
         self.state.configure_opening_watch(config)
+        self.state.configure_doomsday_debut()
         # Validate a persisted wait before any sender can start (fail closed).
         self.state.telegram_send_retry_at()
         if not self.state.subscribers_initialized:
@@ -4732,7 +4742,8 @@ class Watcher(MovieWatcherMixin):
         day = sessions[0].date
         channel = self.config.opening_channel_id
         explicit = bool(sessions[0].regular_room)
-        if not channel and not explicit:
+        is_doomsday = self.config.doomsday_regular and movie == DOOMSDAY_MOVIE_NO
+        if not channel and not explicit and not is_doomsday:
             result = self._broadcast_message(text, category=ALERT_OPEN, show_date=day, movie_no=movie)
             for session in sessions:
                 self.state.mark_notified(session.notification_key(
@@ -4742,8 +4753,12 @@ class Watcher(MovieWatcherMixin):
         with self.state._lock:
             # One durable commit for channel + personalized copies + showing keys.
             # No replay to the channel when starting with an existing history.
-            recipients = tuple(c for c in self.state.subscriber_ids_for(ALERT_OPEN, show_date=day, movie_no=movie)
-                               if c != channel and (not explicit or movie in self.state.selected_movies(c)))
+            debut = is_doomsday and not self.state.data["yongsan_doomsday_debut_handled"]
+            recipients = tuple(c for c in self.state.subscriber_ids()
+                               if c != channel and self.state.wants_show_alert(
+                                   c, ALERT_OPEN, movie, day, explicit_movie_only=explicit, doomsday_debut=debut))
+            if debut:
+                self.state.data["yongsan_doomsday_debut_handled"] = True
             for session in sessions:
                 self.state.mark_notified(session.notification_key(
                     site_no=self.config.site_no, movie_no=self.config.movie_no), session)
@@ -4751,9 +4766,11 @@ class Watcher(MovieWatcherMixin):
                 self.state.queue_pending_delivery(channel, text, ALERT_CHANNEL_OPEN, show_date=day, movie_no=movie)
             added = self.state.queue_broadcast_deliveries(recipients, text, ALERT_OPEN,
                 show_date=day, movie_no=movie, priority_recipient=str(self.config.telegram_chat_id).strip(),
-                explicit_movie_only=explicit)
+                explicit_movie_only=explicit, doomsday_debut=debut)
             if not added:  # no new personal copies → queue_broadcast_deliveries did not save
                 self.state.save()
+        if debut:
+            self.logger.info("둠스데이 최초 오픈: 영화 선택 무관, 개인 대상 %d명, 상영일 %s", len(recipients), day)
         self.logger.info("신규 오픈 대기열: 채널 우선, 개인 대상 %d명, 영화 %s, 상영일 %s", len(recipients), movie, day)
         if self._delivery_worker_running():
             self._delivery_wake_event.set()
@@ -4918,6 +4935,11 @@ class Watcher(MovieWatcherMixin):
             )
         self.state.save()
 
+    def _wants_queued_opening(self, record):
+        return self.state.wants_show_alert(
+            record["chat_id"], ALERT_OPEN, record.get("movie_no") or self.config.movie_no, record.get("show_date"),
+            explicit_movie_only=record.get("explicit_movie_only"), doomsday_debut=record.get("doomsday_debut"))
+
     def _retry_pending_deliveries(
         self,
         pending: Sequence[tuple[str, Mapping[str, Any]]] | None = None,
@@ -4971,8 +4993,7 @@ class Watcher(MovieWatcherMixin):
             elif category == ALERT_OPEN:
                 # One queued entry already identifies one chat. Don't rescan the entire
                 # subscriber list per recipient when checking their current choices.
-                if not self.state.wants_show_alert(chat_id, category, record.get("movie_no") or self.config.movie_no, record.get("show_date"),
-                                                   explicit_movie_only=record.get("explicit_movie_only")):
+                if not self._wants_queued_opening(record):
                     changed = self.state.remove_pending_delivery(key) or changed
                     continue
             elif category == ALERT_REPLY:
@@ -5014,10 +5035,8 @@ class Watcher(MovieWatcherMixin):
                 with self.state._lock:
                     if (key not in self.state.data["pending_deliveries"]
                             or not self.state.is_subscribed(chat_id)
-                            or (record["category"] == ALERT_OPEN and not self.state.wants_show_alert(
-                                chat_id, ALERT_OPEN, record.get("movie_no") or self.config.movie_no, record.get("show_date"),
-                                explicit_movie_only=record.get("explicit_movie_only")))
-                            or not self.state.wants_movie(chat_id, record.get("movie_no") or self.config.movie_no)):
+                            or not (self._wants_queued_opening(record) if record["category"] == ALERT_OPEN
+                                    else self.state.wants_movie(chat_id, record.get("movie_no") or self.config.movie_no))):
                         return key, chat_id, None
             try:
                 rendered = localize_alert(record["text"], self.state.language(chat_id)) if record["category"] in {ALERT_OPEN, ALERT_SEATS, ALERT_SEATS_SWEET, ALERT_SEATS_UNCLASSIFIED} else record["text"]
@@ -7519,8 +7538,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif config.optional_movie_picker:
         logger.info("영화 선택: /movies 활성화, 미선택 시 전체 영화 · 선택 시 해당 영화만 발송. 극장 일정 조회 순서는 유지")
         if config.doomsday_regular:
-            logger.info("용산 일반관 오픈 감시 활성: 둠스데이 (%s)만 포함, 개인은 명시적 선택자만, 채널 게시 %s",
-                        DOOMSDAY_MOVIE_NO, "활성" if config.opening_channel_id else "비활성")
+            logger.info("둠스데이 최초 오픈 알림: %s (영화 선택 무관 1회). 이후 일반관은 선택자만, 채널 게시 %s",
+                        "이미 처리" if watcher.state.data["yongsan_doomsday_debut_handled"] else "대기",
+                        "활성" if config.opening_channel_id else "비활성")
     elif config.multi_movie_enabled:
         logger.info("다중 영화 운영: 극장별 일정 조회, IMAX만 추출, /movies 영화 선택 활성화 (최초 목록 %s)",
                     "완료" if watcher.state.movie_catalog_ready() else "수집 중")

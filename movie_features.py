@@ -27,8 +27,8 @@ def channel_guide(lang, config):
 
 def regular_opening_note(lang):
     return choose(lang,
-        "둠스데이 일반관 오픈도 채널에 게시합니다. 개인 알림은 /movies 에서 둠스데이를 선택한 경우에만 보냅니다.",
-        "Doomsday standard-screen openings also go to the channel. For personal alerts, use /movies and select Doomsday.")
+        "둠스데이 첫 오픈은 영화 선택과 관계없이 한 번 알려드려요. 신규 오픈·상영 요일 설정은 그대로 적용돼요. 이후 일반관 알림도 받으려면 /movies 에서 둠스데이를 선택하세요. 채널에는 일반관 오픈도 계속 게시해요.",
+        "For Doomsday’s first opening only, your movie selection is ignored. Your opening-alert and show-day settings still apply. Select Doomsday in /movies for later standard-screen alerts, or follow the channel for all openings.")
 
 
 def choose(lang, ko, en):
@@ -123,6 +123,21 @@ class MovieStateMixin:
                 record["opened"] = True
                 return True
         return False
+
+    def configure_doomsday_debut(self):
+        """Migrate before the first observation: an old opening is never a new debut."""
+        if not self.doomsday_regular:
+            return
+        with self._lock:
+            flag = "yongsan_doomsday_debut_handled"
+            if flag not in self.data:
+                self.data[flag] = (
+                    any(key.startswith(f"0013:{DOOMSDAY_MOVIE_NO}:") for key in self.data["notified"])
+                    or any(key.startswith("0013:") and rec.get("latest", {}).get(DOOMSDAY_MOVIE_NO)
+                           for key, rec in self.data.get("opening_watches", {}).items())
+                )
+            if type(self.data[flag]) is not bool:
+                raise RuntimeError("Invalid persisted Doomsday debut state")
 
     def observed_movie_dates(self):
         with self._lock:
@@ -223,6 +238,7 @@ class MovieStateMixin:
                 for key, delivery in list(pending.items()):
                     if (delivery.get("chat_id") == str(chat_id)
                             and delivery.get("category") in {"open", "seats", "seats_sweet", "seats_unclassified", "movie_summary"}
+                            and not delivery.get("doomsday_debut")
                             and (delivery.get("category") == "movie_summary" or delivery.get("explicit_movie_only")
                                  or selected or not self.optional_movie_picker)
                             and (delivery.get("movie_no") or self.default_movie_no) == movie_no):

@@ -77,7 +77,12 @@ class OpeningChannelTests(unittest.TestCase):
         self.assertEqual(self.s.pending_delivery_count(), count)
 
     def test_standard_channel_first_explicit_followers_only_and_recheck_after_unfollow(self):
-        # Selectable before the first real observation, and never auto-selected.
+        # After an earlier debut, the ordinary explicit-follower policy resumes.
+        standard = next(s for s in self.doomsday_rooms() if s.regular_room)
+        self.alert(dataclasses.replace(standard, date="2026-12-15"))
+        self.step()
+        self.step()
+        self.w.telegram.reset_mock()
         for chat in ("11","12","13","14"):
             self.s.add_subscriber(chat, initial_movies=[], initial_alert_mode="open")
         for chat in ("11","13","14"):
@@ -92,6 +97,75 @@ class OpeningChannelTests(unittest.TestCase):
         self.s.select_movie("14", DOOMSDAY_MOVIE_NO, False)
         self.step()
         self.assertEqual(self.targets(), [self.channel,"11"])
+        self.assertFalse(self.s.pending_deliveries())
+
+    def test_standard_debut_survives_restart_and_movie_changes_but_respects_opt_out(self):
+        rooms = [s for s in self.doomsday_rooms() if s.regular_room]
+        for chat, movies in (("11", []), ("12", [self.film]), ("13", [self.film, DOOMSDAY_MOVIE_NO]),
+                             ("14", []), ("15", []), ("16", []), ("17", [])):
+            self.s.add_subscriber(chat, initial_movies=movies, initial_alert_mode="open")
+        self.s.set_show_day_selection("14", "weekend")
+        self.s.set_alert_mode("15", "seats")
+        self.w._observe_movies(dt.date(2026,12,16), rooms)
+        self.boot()  # restart after observation but before committing the outbox
+        self.alert(*rooms)
+        marked = [r["chat_id"] for _, r in self.s.pending_deliveries() if r.get("doomsday_debut")]
+        self.assertCountEqual(marked, [self.cfg.telegram_chat_id,"11","12","13","16","17"])
+        self.assertTrue(self.s.select_movie("13", DOOMSDAY_MOVIE_NO, False))
+        self.s.set_alert_mode("16", "seats")
+        self.s.remove_subscriber("17")
+        self.s.save()
+        self.boot()
+        self.alert(*rooms)
+        self.step()
+        self.assertEqual(self.targets(), [self.channel])
+        self.step()
+        self.assertCountEqual(self.targets(), [self.channel, self.cfg.telegram_chat_id, "11", "12", "13"])
+        self.assertEqual(self.s.selected_movies("12"), (self.film,))
+        self.s.add_subscriber("18", initial_movies=[], initial_alert_mode="open")
+        self.alert(dataclasses.replace(rooms[0], date="2026-12-17"))
+        self.assertEqual([r["chat_id"] for _, r in self.s.pending_deliveries()], [self.channel])
+
+    def test_imax_debut_when_both_formats_arrive_only_one_movie_selection_exception(self):
+        rooms = self.doomsday_rooms()
+        imax = next(s for s in rooms if not s.regular_room)
+        self.s.add_subscriber("11", initial_movies=[self.film], initial_alert_mode="open")
+        self.alert(self.show)
+        self.assertFalse(any(r.get("doomsday_debut") for _,r in self.s.pending_deliveries()))
+        self.alert(imax, *rooms[:2])
+        copies = [r for _,r in self.s.pending_deliveries() if r.get("movie_no") == DOOMSDAY_MOVIE_NO]
+        self.assertEqual(sum(r["chat_id"] == self.channel for r in copies), 2)
+        self.assertEqual([("[IMAX]" in r["text"], r.get("doomsday_debut")) for r in copies if r["chat_id"] == "11"],
+                         [(True, True)])
+        self.s.prune_expired(dt.date(2026,12,30))
+        self.s.save()
+        self.boot()
+        self.alert(dataclasses.replace(imax, date="2027-01-01"))
+        later = [r for _,r in self.s.pending_deliveries() if r.get("show_date") == "2027-01-01"]
+        self.assertNotIn("11", [r["chat_id"] for r in later])
+        self.assertFalse(any(r.get("doomsday_debut") for r in later))
+
+    def test_legacy_history_does_not_replay_a_debut(self):
+        first = self.doomsday_rooms()[0]
+        self.s.add_subscriber("11", initial_movies=[self.film], initial_alert_mode="open")
+        del self.s.data["yongsan_doomsday_debut_handled"]
+        self.s.mark_notified(first.notification_key(site_no=self.cfg.site_no,movie_no=self.cfg.movie_no), first)
+        self.s.save()
+        self.boot()
+        self.alert(dataclasses.replace(first, date="2026-12-17"))
+        self.assertTrue(self.s.data["yongsan_doomsday_debut_handled"])
+        self.assertEqual([r["chat_id"] for _,r in self.s.pending_deliveries()], [self.channel])
+
+    def test_debut_with_no_channel_works_on_imax_and_does_not_require_any_follower(self):
+        self.cfg = dataclasses.replace(self.cfg, opening_channel_id="")
+        self.boot()
+        self.s.add_subscriber("11", initial_movies=[self.film], initial_alert_mode="open")
+        imax = next(s for s in self.doomsday_rooms() if not s.regular_room)
+        self.alert(imax)
+        self.boot()
+        self.step()
+        self.assertCountEqual(self.targets(), [self.cfg.telegram_chat_id, "11"])
+        self.alert(imax)
         self.assertFalse(self.s.pending_deliveries())
 
     def test_channel_first_then_filtered_personal_and_no_replay_across_restart(self):
