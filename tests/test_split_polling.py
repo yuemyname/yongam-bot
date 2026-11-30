@@ -24,7 +24,7 @@ class SplitPollingTests(unittest.TestCase):
             target_end=self.DAY+dt.timedelta(days=1),
             poll_interval_seconds=60, seat_poll_interval_seconds=120,
             cgv_request_spacing_seconds=2, scan_mode='frontier', cursor_probe_days=5,
-            multi_movie_enabled=True, subscriptions_enabled=True,
+            multi_movie_enabled=True, movie_selection_required=True, subscriptions_enabled=True,
         )
         self.now = 1000.0
         self.schedule_cost = 1.0

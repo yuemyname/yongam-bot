@@ -20,7 +20,7 @@ class StartMovieSelectionTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         self.config = dataclasses.replace(make_config(Path(temporary.name)),
-            multi_movie_enabled=True, subscriptions_enabled=True, seat_alert_sweet_only=True)
+            multi_movie_enabled=True, movie_selection_required=True, subscriptions_enabled=True, seat_alert_sweet_only=True)
         self.watcher = self.make_watcher()
         self.watcher.state.data['movie_catalog'][self.FILM] = {'title': '새 영화'}
         self.watcher.state.data['movie_catalog_initialized'] = True

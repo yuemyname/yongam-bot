@@ -1,0 +1,102 @@
+import dataclasses
+import datetime as dt
+import logging
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from movie_features import public_guide, public_help, public_welcome
+from test_movies import row
+from test_watcher import make_config, _kst
+from watcher import Config, Watcher
+
+
+class OptionalMoviesTests(unittest.TestCase):
+    today = dt.date(2026, 11, 30)
+    pins = (dt.date(2026, 12, 16), dt.date(2026, 12, 21))
+    film, other = "30001992", "30001790"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cfg = dataclasses.replace(make_config(Path(tmp.name)), multi_movie_enabled=True,
+            open_only_mode=True, subscriptions_enabled=True, dynamic_date_window=True,
+            scan_mode="monthly", seat_poll_interval_seconds=120, poll_interval_seconds=60,
+            monthly_priority_date=self.pins[0], monthly_priority_from=self.pins[1],
+            monthly_pin_movie_no=self.film, monthly_follow_movies=(self.other,))
+        clock = patch.object(Config, "local_now", return_value=_kst(self.today))
+        clock.start()
+        self.addCleanup(clock.stop)
+        self.boot()
+
+    def boot(self):
+        self.w = Watcher(self.cfg, logger=logging.getLogger("optional-movies"))
+        self.w.telegram = Mock()
+        self.w.cgv = Mock()
+        self.w._delivery_worker_running = Mock(return_value=True)
+        self.s = self.w.state
+
+    def test_queue_filter_existing_new_missing_mode_weekday_and_restart(self):
+        for chat, movies, mode in [("11", [self.film], "all"), ("12", [self.other], "open"),
+                ("13", [], "open"), ("14", None, "open"), ("15", [], "seats"), ("16", [], "open")]:
+            self.s.add_subscriber(chat, initial_movies=movies, initial_alert_mode=mode)
+        self.s.set_show_day_selection("16", "weekend")
+        self.s.finish_movie_baseline()
+        self.w.cgv.fetch_date.side_effect = lambda day: {"data": [
+            row(self.film, "Test IMAX", "1400", scnYmd="20261216")] if day == self.pins[0] else []}
+        self.w.run_cycle()
+        pending = [r for _, r in self.s.pending_deliveries()]
+        self.assertEqual({r["category"] for r in pending}, {"open"})
+        self.assertEqual({r["chat_id"] for r in pending} & set(map(str, range(11, 17))), {"11", "13", "14"})
+        self.w.cgv.fetch_seat_snapshot.assert_not_called()
+        # Last deselection keeps the queued opening; restricting to another film drops it.
+        self.s.data["movie_catalog"][self.other] = {"title": "Another movie"}
+        self.assertTrue(self.s.select_movie("11", self.film, False))
+        self.assertTrue(self.s.select_movie("13", self.other, True))
+        self.s.save()
+        self.boot()
+        self.w._retry_pending_deliveries()
+        sent = {c.kwargs["chat_id"] for c in self.w.telegram.send_message.call_args_list}
+        self.assertEqual(sent & set(map(str, range(11, 17))), {"11", "14"})
+        self.assertFalse(self.s.pending_deliveries())
+
+    def test_cold_start_cadence_survives_optional_picker_and_restart(self):
+        seen = set()
+        for _ in range(3):
+            self.w.cgv.fetch_date.return_value = {"data": []}
+            self.w.run_cycle()
+            dates = [c.args[0] for c in self.w.cgv.fetch_date.call_args_list]
+            self.assertEqual(tuple(dates[:2]), self.pins)
+            self.assertEqual(len(dates), 16)
+            seen.update(dates)
+            self.boot()
+        self.assertEqual(seen, set(self.cfg.target_dates(today=self.today)))
+        self.assertTrue(self.s.movie_catalog_ready())
+
+    def test_picker_labels_and_round_trip_in_both_languages(self):
+        chat = self.cfg.telegram_chat_id  # a legacy subscription without movies
+        self.assertEqual(self.s.selected_movies(chat), ())
+        self.s.data["movie_catalog"][self.film] = {"title": "영화 제목"}
+        for lang, all_label in [("ko", "용산 IMAX 모든 영화"), ("en", "All Yongsan IMAX films")]:
+            self.s.set_language(chat, lang)
+            body, buttons = self.w._movie_start_reply(chat, "private")
+            self.assertIn(all_label, body)
+            self.assertTrue(buttons["inline_keyboard"])
+            for body in (public_guide(lang, self.cfg), public_welcome(lang, self.cfg),
+                         public_help(lang, self.cfg), self.w._status_reply(chat)):
+                self.assertIn("/movies", body)
+            self.assertIn(all_label, self.w._status_reply(chat))
+            def tap():
+                _, keyboard = self.w._movie_menu(chat)
+                button = next(b for row in keyboard["inline_keyboard"] for b in row if self.film in b["callback_data"])
+                self.w._handle_movie_callback({"id":"c", "data":button["callback_data"],
+                    "from":{"id":chat,"is_bot":False}, "message":{"chat":{"id":chat,"type":"private"}}})
+            tap()
+            self.assertTrue(self.s.wants_movie(chat, self.film))
+            self.assertFalse(self.s.wants_movie(chat, self.other))
+            self.assertIn("영화 제목", self.w._status_reply(chat))
+            tap()
+            self.assertTrue(self.s.wants_movie(chat, self.other))
+            self.assertIn(all_label, self.w._status_reply(chat))
+        self.w.cgv.fetch_date.assert_not_called()

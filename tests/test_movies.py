@@ -30,7 +30,7 @@ class MovieTests(unittest.TestCase):
     def setUp(self):
         temp = tempfile.TemporaryDirectory()
         self.addCleanup(temp.cleanup)
-        self.config = dataclasses.replace(make_config(Path(temp.name)), multi_movie_enabled=True,
+        self.config = dataclasses.replace(make_config(Path(temp.name)), multi_movie_enabled=True, movie_selection_required=True,
                                           subscriptions_enabled=True, open_only_mode=True)
         clock = patch.object(Config, "local_now", return_value=_kst(DAY))
         clock.start()

@@ -14,6 +14,7 @@ import unittest
 from unittest.mock import patch
 import urllib.parse
 from zoneinfo import ZoneInfo
+from movie_features import public_help
 
 from watcher import (
     ALERT_MODE_ALL,
@@ -5420,13 +5421,12 @@ class DocumentedCommandTests(unittest.TestCase):
         self.assertEqual(listed, self._botfather_commands())
 
     def test_help_matches_the_registered_commands(self):
-        source = (self.REPO / "watcher.py").read_text(encoding="utf-8")
-        block = source.split('"🎬 CGV 용산 IMAX 알림 봇\\n\\n"')[1].split(
-            "elif command"
-        )[0]
-        listed = re.findall(r'"(/[a-z0-9_]+) -', block)
-
-        self.assertEqual(listed, self._botfather_commands())
+        # Check the actual multi-film help renderer, not legacy single-film source text.
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = dataclasses.replace(make_config(Path(tmp)), multi_movie_enabled=True)
+            for lang in ("ko", "en"):
+                listed = re.findall(r"^(/[a-z0-9_]+) —", public_help(lang, cfg), re.M)
+                self.assertEqual(listed, self._botfather_commands())
 
     def test_documented_settings_exist_in_the_code(self):
         source = (self.REPO / "watcher.py").read_text(encoding="utf-8")

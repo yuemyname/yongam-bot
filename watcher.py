@@ -37,7 +37,7 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from cgv_header_probe import run_header_probe_once
 from cgv_wire_trace import WireHeaderTrace
 from cgv_public_matrix import run_matrix_once
-from movie_features import MovieStateMixin, MovieWatcherMixin, localize_alert
+from movie_features import MovieStateMixin, MovieWatcherMixin, localize_alert, public_welcome
 
 
 APP_NAME = "CGV Telegram Watcher"
@@ -93,6 +93,8 @@ DEFAULT_SCAN_MODE = SCAN_MODE_CURSOR
 # Alert categories a broadcast can belong to.  "system" messages (fetch error
 # notices) always reach every subscriber regardless of their preference.
 ALERT_OPEN = "open"
+# Never a subscriber category: addressed only to the verified broadcast channel.
+ALERT_CHANNEL_OPEN = "channel_open"
 ALERT_SEATS = "seats"
 # A classified seat-change alert rendered only with the subscriber's preferred
 # central-seat preset.  Keeping a separate category also makes queued Telegram
@@ -114,6 +116,7 @@ ALERT_REPLY = "reply"
 # are the reason this bot exists, so they always pre-empt seat changes and
 # operator announcements at the next short sender batch boundary.
 DELIVERY_CATEGORY_PRIORITIES = {
+    ALERT_CHANNEL_OPEN: -1,
     "movie": 0,
     ALERT_OPEN: 0,
     ALERT_REPLY: 5,
@@ -639,6 +642,11 @@ class Config:
     cgv_public_matrix_base_date: dt.date | None = None
     cgv_public_matrix_compare_date: dt.date | None = None
     multi_movie_enabled: bool = False
+    # Opt-in compatibility for installations that explicitly require a film picker.
+    movie_selection_required: bool = False
+    movie_selection_optional: bool = True
+    opening_channel_id: str = ""
+    monthly_fill_idle: bool = False
     # Zero retains legacy combined scans. Positive values enable schedule-first
     # polling and a separate minimum interval for each showing's seat work.
     seat_poll_interval_seconds: int = 0
@@ -646,6 +654,23 @@ class Config:
     monthly_priority_from: dt.date | None = None
     monthly_pin_movie_no: str = ""
     monthly_follow_movies: tuple[str, ...] = ()
+
+    @property
+    def sitewide_rotation(self) -> bool:
+        return self.multi_movie_enabled and not self.movie_selection_required
+
+    @property
+    def continuous_opening_scan(self) -> bool:
+        return (self.monthly_fill_idle and self.sitewide_rotation and self.open_only_mode
+                and self.scan_mode == SCAN_MODE_MONTHLY)
+
+    @property
+    def optional_movie_picker(self) -> bool:
+        return self.sitewide_rotation and self.movie_selection_optional
+
+    @property
+    def all_imax_movies(self) -> bool:
+        return self.sitewide_rotation and not self.movie_selection_optional
 
     @classmethod
     def from_env_file(
@@ -669,6 +694,11 @@ class Config:
 
         token = value("TELEGRAM_BOT_TOKEN")
         chat_id = value("TELEGRAM_CHAT_ID")
+        opening_channel_id = value("TELEGRAM_OPENING_CHANNEL_ID")
+        if opening_channel_id and not re.fullmatch(r"-100[0-9]+", opening_channel_id):
+            raise ConfigurationError("TELEGRAM_OPENING_CHANNEL_ID에는 확인한 채널의 숫자 ID(-100…)를 입력하세요.")
+        if opening_channel_id and opening_channel_id == chat_id:
+            raise ConfigurationError("공개 채널과 운영자 채팅은 다른 대상으로 설정하세요.")
         placeholders = {"", "여기에_봇_토큰", "여기에_채팅_ID", "YOUR_BOT_TOKEN", "YOUR_CHAT_ID"}
         if not allow_missing_telegram and token in placeholders:
             raise ConfigurationError("TELEGRAM_BOT_TOKEN을 .env에 입력하세요.")
@@ -790,6 +820,8 @@ class Config:
             open_only_mode=open_only_mode,
             telegram_bot_token=token,
             telegram_chat_id=chat_id,
+            opening_channel_id=opening_channel_id,
+            monthly_fill_idle=_parse_bool(value("MONTHLY_FILL_IDLE", "false"), name="MONTHLY_FILL_IDLE"),
             api_url=value("CGV_API_URL", DEFAULT_API_URL),
             seat_api_url=value("CGV_SEAT_API_URL", DEFAULT_SEAT_API_URL),
             booking_url=value("CGV_BOOKING_URL", DEFAULT_BOOKING_URL),
@@ -799,6 +831,8 @@ class Config:
             movie_no=value("CGV_MOVIE_NO", "30001323"),
             movie_label=value("MOVIE_LABEL", "오디세이"),
             multi_movie_enabled=_parse_bool(value("MULTI_MOVIE_ENABLED", "false"), name="MULTI_MOVIE_ENABLED"),
+            movie_selection_required=_parse_bool(value("MOVIE_SELECTION_REQUIRED", "false"), name="MOVIE_SELECTION_REQUIRED"),
+            movie_selection_optional=_parse_bool(value("MOVIE_SELECTION_OPTIONAL", "true"), name="MOVIE_SELECTION_OPTIONAL"),
             rtctl_scope_code=value("CGV_RTCTL_SCOPE_CODE", "08"),
             dynamic_date_window=dynamic_date_window,
             target_window_days=target_window_days,
@@ -1569,7 +1603,8 @@ class CgvClient:
                 pass
 
     def _request(
-        self, url: str, *, headers: Mapping[str, str], attempts: int = 2
+        self, url: str, *, headers: Mapping[str, str], attempts: int = 2,
+        deadline: float | None = None,
     ) -> tuple[int, bytes, str, str, dict[str, str]]:
         parsed = urllib.parse.urlsplit(url)
         target = urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
@@ -1578,6 +1613,15 @@ class CgvClient:
             connection = self._connection_for(url)
             capture = self._wire_trace.begin(connection, url)
             try:
+                if deadline is not None:
+                    # Budget only optional date requests. Restore normal socket and
+                    # connection timeouts before a priority request reuses the connection.
+                    timeout = min(self.config.request_timeout_seconds, deadline - time.monotonic())
+                    if timeout <= 0:
+                        raise TimeoutError("일반 날짜 조회 시간 예산 종료")
+                    connection.timeout = timeout
+                    if connection.sock is not None:
+                        connection.sock.settimeout(timeout)
                 connection.request("GET", target, headers=dict(headers))
                 response = connection.getresponse()
                 body = response.read(5_000_001)
@@ -1603,13 +1647,17 @@ class CgvClient:
                 if attempt + 1 < attempts:
                     continue
             finally:
+                if deadline is not None:
+                    connection.timeout = self.config.request_timeout_seconds
+                    if connection.sock is not None:
+                        connection.sock.settimeout(connection.timeout)
                 if capture is not None:
                     capture.close()
         assert last_error is not None
         raise last_error
 
     def _get_json(
-        self, url: str, *, referer: str, single_attempt: bool = False
+        self, url: str, *, referer: str, single_attempt: bool = False, deadline: float | None = None
     ) -> Any:
         headers = {
             "Accept": "application/json",
@@ -1624,7 +1672,8 @@ class CgvClient:
         try:
             for redirect_count in range(4):
                 status, body, content_type, location, diagnostics = self._request(
-                    current_url, headers=headers, attempts=1 if single_attempt else 2
+                    current_url, headers=headers, attempts=1 if single_attempt else 2,
+                    **({"deadline": deadline} if deadline is not None else {}),
                 )
                 if status not in {301, 302, 303, 307, 308}:
                     break
@@ -1678,7 +1727,7 @@ class CgvClient:
             raise FetchError("CGV 응답을 JSON으로 해석할 수 없습니다.") from exc
 
     def fetch_date(
-        self, show_date: dt.date, *, single_attempt: bool = False
+        self, show_date: dt.date, *, single_attempt: bool = False, deadline: float | None = None
     ) -> Any:
         if self.config.multi_movie_enabled:
             query = urllib.parse.urlencode({
@@ -1690,6 +1739,7 @@ class CgvClient:
                 f"https://cgv.co.kr/api/v1/booking/searchMovScnInfo?{query}",
                 referer="https://cgv.co.kr/cnm/movieBook/cinema",
                 single_attempt=single_attempt,
+                **({"deadline": deadline} if deadline is not None else {}),
             )
             if (not isinstance(payload, dict) or payload.get("statusCode") != 0
                     or not isinstance(payload.get("data"), list)):
@@ -2671,6 +2721,34 @@ class StateStore(MovieStateMixin):
                     continue
             return tuple(sorted(dates))
 
+    def least_recent_schedule_dates(self, dates: Sequence[dt.date]) -> tuple[dt.date, ...]:
+        """Use real saved observations across restarts; unseen days sort first.
+
+        Failed requests count as attempts (not successes) for fair scheduling.
+        Skipping a date for lack of time does not advance it.
+        """
+        with self._lock:
+            cache = self.data.get("movie_sessions", {})
+            failures = self.data.get("failed_schedule_dates", {})
+            def order(day):
+                key = day.isoformat()
+                stamps = [cache.get(key, {}).get("checked_at"), failures.get(key, {}).get("last_attempt_at")]
+                valid = []
+                for stamp in stamps:
+                    try:
+                        parsed = dt.datetime.fromisoformat(stamp)
+                        if parsed.tzinfo is not None:
+                            valid.append(parsed.timestamp())
+                    except (TypeError, ValueError):
+                        pass
+                return max(valid, default=float("-inf")), day
+            return tuple(sorted(dates, key=order))
+
+    def record_failed_schedule_attempt(self, day: dt.date, now: dt.datetime) -> None:
+        with self._lock:
+            self.note_schedule_failure(day)
+            self.data["failed_schedule_dates"][day.isoformat()]["last_attempt_at"] = now.isoformat()
+
     def pending_deliveries(self) -> tuple[tuple[str, dict[str, Any]], ...]:
         """Return a stable copy so Telegram calls happen outside the state lock."""
 
@@ -2756,15 +2834,16 @@ class StateStore(MovieStateMixin):
             min_seats_counts = {minimum: 0 for minimum in MIN_SEATS_CHOICES}
             seat_times = {"all": 0, "filtered": 0}
             seat_dates = {"all": 0, "filtered": 0}
-            catalog = self.movie_catalog()
+            catalog = {} if self.all_imax_movies else self.movie_catalog()
             movie_counts = {number: 0 for number in catalog}
             no_movie_selected = 0
             for chat_id, record in self.data["subscribers"].items():
-                selected = set(self.selected_movies(chat_id))
-                if not selected:
-                    no_movie_selected += 1
-                for number in selected:
-                    movie_counts[number] = movie_counts.get(number, 0) + 1
+                if not self.all_imax_movies:
+                    selected = set(self.selected_movies(chat_id))
+                    if not selected:
+                        no_movie_selected += 1
+                    for number in selected:
+                        movie_counts[number] = movie_counts.get(number, 0) + 1
                 modes[self.alert_mode(chat_id)] += 1
                 show_days[self.show_day_selection(chat_id)] += 1
                 seat_selections[self.seat_selection(chat_id)] += 1
@@ -2824,10 +2903,6 @@ class StateStore(MovieStateMixin):
                 return True
             return minimum <= seats_available
 
-        def wants_this_date(chat_id: str) -> bool:
-            return (self.wants_movie(chat_id, movie_no)
-                    and self.wants_show_date(chat_id, show_date))
-
         if category in {ALERT_NOTICE, "movie"}:
             return self.subscriber_ids()
         if category == ALERT_SYSTEM:
@@ -2862,9 +2937,14 @@ class StateStore(MovieStateMixin):
             return tuple(
                 str(chat_id)
                 for chat_id in self.data["subscribers"]
-                if category in ALERT_MODES[self.alert_mode(chat_id)]
-                and wants_this_date(chat_id)
+                if self.wants_show_alert(chat_id, category, movie_no, show_date)
             )
+
+    def wants_show_alert(self, chat_id, category, movie_no, show_date):
+        return (self.is_subscribed(chat_id)
+                and category in ALERT_MODES[self.alert_mode(chat_id)]
+                and self.wants_movie(chat_id, movie_no)
+                and self.wants_show_date(chat_id, show_date))
 
     def _wants_seat_show(self, chat_id, movie_no, show_date, show_time) -> bool:
         return (ALERT_SEATS in ALERT_MODES[self.alert_mode(chat_id)]
@@ -2916,8 +2996,8 @@ class StateStore(MovieStateMixin):
                 "seat_selection": SEAT_SELECTION_SWEET if self.sweet_only else DEFAULT_SEAT_SELECTION,
                 "min_seats": MIN_SEATS_DEFAULT,
             }
-            # Missing movies means the legacy default. Explicitly empty means
-            # the new subscriber has not chosen any films yet. Set it under
+            # Missing and explicitly empty both mean unrestricted in optional mode.
+            # Keep their legacy distinction on disk. Set initial choices under
             # the same lock as registration, before the scanner can see them.
             if initial_movies is not None:
                 self.data["subscribers"][key]["movies"] = list(initial_movies)
@@ -3447,6 +3527,11 @@ class ScanPlan:
     priority_rotation: tuple[dt.date, ...] = ()
     movie_targets: tuple[tuple[str, dt.date], ...] = ()
     seat_rotation: tuple[dt.date, ...] = ()
+    opening_phase: str = ""
+    # Only these dates can start without room in the current minute.
+    core_dates: tuple[dt.date, ...] = ()
+    neighbor_dates: tuple[dt.date, ...] = ()
+    gap_assignments: tuple[tuple[str, dt.date], ...] = ()
 
     def probe_hit(self, latest_session_date: str) -> bool:
         if self.open_end is None or not latest_session_date:
@@ -3571,6 +3656,8 @@ class Watcher(MovieWatcherMixin):
         self._header_probe_checked = False
         self.state.load()
         self.state.configure_movies(config.movie_no, config.movie_label)
+        self.state.all_imax_movies = config.all_imax_movies
+        self.state.optional_movie_picker = config.optional_movie_picker
         self.state.configure_opening_watch(config)
         # Validate a persisted wait before any sender can start (fail closed).
         self.state.telegram_send_retry_at()
@@ -3639,6 +3726,8 @@ class Watcher(MovieWatcherMixin):
             raise TelegramDeferred(retry_at) from exc
 
     def _send_or_queue_reply(self, text: str, *, chat_id: str, reply_markup: dict | None = None) -> bool:
+        if chat_id == self.config.opening_channel_id and chat_id:
+            raise TelegramError("신규 오픈 전용 채널에는 개인 답장을 보낼 수 없습니다.")
         try:
             self._send_telegram(text, chat_id=chat_id, **({"reply_markup": reply_markup} if reply_markup else {}))
         except TelegramDeferred:
@@ -3993,12 +4082,22 @@ class Watcher(MovieWatcherMixin):
         )
 
     @classmethod
-    def _ordered_delivery_candidates(cls, pending):
-        """Serialize showings, settings and the optional first-time welcome."""
+    def _ordered_delivery_candidates(cls, pending, opening_channel_id=""):
+        """Serialize movie replies. Give each channel post its first actual send before matching DMs."""
+        def opening_key(record):
+            return record.get("movie_no"), record.get("show_date"), record["text"]
+        channel_first = {opening_key(r) for _, r in pending
+                         if r["category"] == ALERT_CHANNEL_OPEN and r["chat_id"] == opening_channel_id
+                         and not r.get("attempts")} if opening_channel_id else set()
         summary_chats = set()
         candidates = []
         for item in sorted(pending, key=cls._delivery_sort_key):
             record = item[1]
+            if channel_first and record["category"] == ALERT_OPEN and opening_key(record) in channel_first:
+                # The per-chat send gate can defer a second channel post without
+                # making an API call. Wait just for its turn; a real failed attempt
+                # releases these DMs. Other openings remain independent.
+                continue
             if record["category"] in MOVIE_SELECTION_DELIVERIES:
                 if record["chat_id"] in summary_chats:
                     continue
@@ -4037,7 +4136,7 @@ class Watcher(MovieWatcherMixin):
             now = dt.datetime.now(dt.timezone.utc)
             # Include a backed-off summary head, not its ready continuation,
             # so this loop sleeps until retry instead of spinning on the tail.
-            pending = self._ordered_delivery_candidates(self.state.pending_deliveries())
+            pending = self._ordered_delivery_candidates(self.state.pending_deliveries(), self.config.opening_channel_id)
             due = [
                 item
                 for item in pending
@@ -4127,6 +4226,62 @@ class Watcher(MovieWatcherMixin):
                         movie_targets=targets, priority_dates=priority, priority_rotation=page,
                         seat_rotation=seats, monthly_rotation=sweep)
 
+    def _plan_continuous_openings(self, window, *, cycle_core=None) -> ScanPlan:
+        targets = self.config.opening_targets()
+        def plan(phase, core, extra=(), *, neighbors=(), gaps=()):
+            priority = tuple(dict.fromkeys(day for day in (*core, *extra) if day in window))
+            page = self.state.least_recent_schedule_dates([day for day in window if day not in priority])
+            return ScanPlan(priority + page, full_scan=False, window_end=window[-1],
+                            priority_dates=priority, monthly_rotation=page, opening_phase=phase,
+                            core_dates=tuple(day for day in priority if day in core),
+                            neighbor_dates=tuple(neighbors), gap_assignments=tuple(gaps))
+
+        if len(targets) != 2:
+            return plan("", (self.config.monthly_priority_date, self.config.monthly_priority_from))
+
+        opened, latest = self.state.opening_progress()
+        step = dt.timedelta(days=1)
+        # Only the one-time neighbor sweep depends on the exact trigger. Each
+        # movie's high-water mark advances independently, even before that sweep.
+        # Freeze both leading dates for this tick when splicing in the sweep.
+        core = cycle_core if cycle_core is not None else tuple(
+            latest[number] + step if number in latest else anchor for number, anchor in targets)
+        (_, first), (_, second) = targets
+        complete, checked, cursors = self.state.opening_scan_checkpoint()
+        if opened and not complete:
+            # The triggering date is already confirmed. Check the other anchor, then
+            # alternate offsets from the ORIGINAL anchors, not newly discovered maxima.
+            batch = [second] + [anchor + offset * step for offset in range(1, 5)
+                                for anchor in (first, second)]
+            pending = tuple(day for day in dict.fromkeys(batch) if day != first and day in window
+                            and day.isoformat() not in checked)
+            if pending:
+                return plan("neighbors", core, pending, neighbors=pending)
+
+        known = self.state.observed_movie_dates()
+        rings = {}
+        for number, anchor in targets:
+            last = latest.get(number)
+            missing = [d for d in window if last and anchor <= d < last
+                       and d.isoformat() not in known.get(number, ())]
+            cursor = cursors.get(number, "")
+            rings[number] = [d for d in missing if d.isoformat() > cursor] + [
+                d for d in missing if d.isoformat() <= cursor]
+        # One hole per film first; if only one film has holes, give it both slots.
+        gaps = []
+        claimed = set(core)
+        for _ in range(2):
+            for number, _anchor in targets:
+                day = next((d for d in rings[number] if d not in claimed), None)
+                if day is not None:
+                    claimed.add(day)
+                    gaps.append((number, day))
+                    if len(gaps) == 2:
+                        break
+            if len(gaps) == 2:
+                break
+        return plan("next" if opened else "independent", core, [d for _, d in gaps], gaps=gaps)
+
     def _plan_scan(self, today: dt.date) -> ScanPlan:
         """Choose the dates to request this cycle.
 
@@ -4141,6 +4296,19 @@ class Watcher(MovieWatcherMixin):
             return ScanPlan(dates=tuple(window), full_scan=True)
 
         if self.config.scan_mode == SCAN_MODE_MONTHLY:
+            if self.config.sitewide_rotation:
+                if self.config.continuous_opening_scan:
+                    return self._plan_continuous_openings(window)
+                # Legacy bounded ring pins the two exact dates even after they open.
+                pins = tuple(d for d in window if d in (
+                    self.config.monthly_priority_date, self.config.monthly_priority_from))
+                rest = [d for d in window if d not in pins]
+                last = self.state.monthly_last_date()
+                if last is not None:
+                    rest = [d for d in rest if d > last] + [d for d in rest if d <= last]
+                page = tuple(rest[:MONTHLY_SCHEDULE_BUDGET - len(pins)])
+                return ScanPlan(pins + page, full_scan=len(page) == len(rest),
+                                window_end=window[-1], priority_dates=pins, monthly_rotation=page)
             near = window[:MONTHLY_NEAR_DAYS]
             distant = window[MONTHLY_NEAR_DAYS:]
             pin = self.config.monthly_priority_date
@@ -4358,9 +4526,14 @@ class Watcher(MovieWatcherMixin):
         if self._last_cgv_request_finished_at is None:
             return
         elapsed = time.monotonic() - self._last_cgv_request_finished_at
-        remaining = self.config.cgv_request_spacing_seconds - elapsed
+        remaining = self._cgv_spacing() - elapsed
         if remaining > 0:
             time.sleep(remaining)
+
+    def _cgv_spacing(self) -> int:
+        if self.config.continuous_opening_scan:
+            return max(2, self.config.cgv_request_spacing_seconds)
+        return self.config.cgv_request_spacing_seconds
 
     def _mark_cgv_request_finished(self) -> None:
         self._last_cgv_request_finished_at = time.monotonic()
@@ -4497,6 +4670,41 @@ class Watcher(MovieWatcherMixin):
             "\n".join(lines), category=ALERT_SYSTEM, recipients=operator
         )
 
+    def _publish_openings(self, text: str, sessions: Sequence[BookingSession]) -> tuple[int, int, int]:
+        """Only formatted, newly detected showings may reach the public channel."""
+        movie = sessions[0].movie_no or self.config.movie_no
+        day = sessions[0].date
+        channel = self.config.opening_channel_id
+        if not channel:
+            result = self._broadcast_message(text, category=ALERT_OPEN, show_date=day, movie_no=movie)
+            for session in sessions:
+                self.state.mark_notified(session.notification_key(
+                    site_no=self.config.site_no, movie_no=self.config.movie_no), session)
+            return result
+
+        with self.state._lock:
+            # One durable commit for channel + personalized copies + showing keys.
+            # No replay to the channel when starting with an existing history.
+            recipients = tuple(c for c in self.state.subscriber_ids_for(ALERT_OPEN, show_date=day, movie_no=movie)
+                               if c != channel)
+            for session in sessions:
+                self.state.mark_notified(session.notification_key(
+                    site_no=self.config.site_no, movie_no=self.config.movie_no), session)
+            self.state.queue_pending_delivery(channel, text, ALERT_CHANNEL_OPEN, show_date=day, movie_no=movie)
+            added = self.state.queue_broadcast_deliveries(recipients, text, ALERT_OPEN,
+                show_date=day, movie_no=movie, priority_recipient=str(self.config.telegram_chat_id).strip())
+            if not added:  # no new personal copies → queue_broadcast_deliveries did not save
+                self.state.save()
+        self.logger.info("신규 오픈 대기열: 채널 우선, 개인 대상 %d명, 영화 %s, 상영일 %s", len(recipients), movie, day)
+        if self._delivery_worker_running():
+            self._delivery_wake_event.set()
+        else:  # --once: use the same ordered delivery path; never send unrelated queued records.
+            batch = [(k, r) for k, r in self.state.pending_deliveries()
+                     if r["category"] in {ALERT_CHANNEL_OPEN, ALERT_OPEN}
+                     and r["text"] == text and r.get("movie_no") == movie and r.get("show_date") == day]
+            self._retry_pending_deliveries(batch)
+        return len(recipients), 0, len(recipients)  # accepted personal deliveries
+
     def _broadcast_message(
         self,
         text: str,
@@ -4538,6 +4746,8 @@ class Watcher(MovieWatcherMixin):
                 movie_no=movie_no,
             )
         )
+        if self.config.opening_channel_id:
+            subscriber_ids = tuple(c for c in subscriber_ids if c != self.config.opening_channel_id)
         if subscriber_ids and self._delivery_worker_running():
             added = self.state.queue_broadcast_deliveries(
                 subscriber_ids, text, category, show_date=show_date,
@@ -4676,6 +4886,15 @@ class Watcher(MovieWatcherMixin):
                 continue
             chat_id = record["chat_id"]
             category = record["category"]
+            if chat_id == self.config.opening_channel_id and category != ALERT_CHANNEL_OPEN:
+                changed = self.state.remove_pending_delivery(key) or changed
+                continue
+            # A previous release may have queued a picker prompt just before
+            # the switch. Keep real opening/seat deliveries and their dedup keys.
+            if ((self.config.sitewide_rotation and category == "movie")
+                    or (self.config.all_imax_movies and category in MOVIE_SELECTION_DELIVERIES)):
+                changed = self.state.remove_pending_delivery(key) or changed
+                continue
             if self.config.seat_alert_sweet_only and category in {ALERT_SEATS, ALERT_SEATS_UNCLASSIFIED}:
                 changed = self.state.remove_pending_delivery(key) or changed
                 continue
@@ -4686,7 +4905,24 @@ class Watcher(MovieWatcherMixin):
                 continue
             # ALERT_SYSTEM has no subscribers by design — it is addressed to
             # the operator — so ask the same source the original send used.
-            eligible = {chat_id} if category == ALERT_REPLY else set(
+            if category == ALERT_CHANNEL_OPEN:
+                if chat_id != self.config.opening_channel_id:
+                    changed = self.state.remove_pending_delivery(key) or changed
+                    continue
+            elif category == ALERT_OPEN:
+                # One queued entry already identifies one chat. Don't rescan the entire
+                # subscriber list per recipient when checking their current choices.
+                if not self.state.wants_show_alert(chat_id, category, record.get("movie_no") or self.config.movie_no, record.get("show_date")):
+                    changed = self.state.remove_pending_delivery(key) or changed
+                    continue
+            elif category == ALERT_REPLY:
+                pass
+            elif category in MOVIE_SELECTION_DELIVERIES:
+                if (not self.state.is_subscribed(chat_id) or (category == "movie_summary"
+                        and record.get("movie_no") not in self.state.selected_movies(chat_id))):
+                    changed = self.state.remove_pending_delivery(key) or changed
+                    continue
+            elif chat_id not in (
                 self._operator_recipients()
                 if category == ALERT_SYSTEM
                 else self.state.subscriber_ids_for(
@@ -4696,12 +4932,7 @@ class Watcher(MovieWatcherMixin):
                     show_time=record.get("show_time"),
                     movie_no=record.get("movie_no") or (self.config.movie_no if category in {ALERT_OPEN, ALERT_SEATS, ALERT_SEATS_SWEET, ALERT_SEATS_UNCLASSIFIED} else None),
                 )
-            )
-            if category == "movie_summary":
-                eligible = {chat_id} if self.state.is_subscribed(chat_id) and self.state.wants_movie(chat_id, record.get("movie_no")) else set()
-            elif category == "movie_welcome":
-                eligible = {chat_id} if self.state.is_subscribed(chat_id) else set()
-            if chat_id not in eligible:
+            ):
                 changed = self.state.remove_pending_delivery(key) or changed
                 continue
             if category in MOVIE_SELECTION_DELIVERIES and summary_heads.get(chat_id) != key:
@@ -4718,10 +4949,13 @@ class Watcher(MovieWatcherMixin):
                     if (key not in self.state.data["pending_deliveries"]
                             or not self.state.is_subscribed(chat_id)):
                         return key, chat_id, None
-            # A command can cancel a queued film after this batch was copied.
+            # A command can unsubscribe a chat after this batch was copied.
             if record["category"] in {ALERT_OPEN, ALERT_SEATS, ALERT_SEATS_SWEET, ALERT_SEATS_UNCLASSIFIED, "movie_summary"}:
                 with self.state._lock:
                     if (key not in self.state.data["pending_deliveries"]
+                            or not self.state.is_subscribed(chat_id)
+                            or (record["category"] == ALERT_OPEN and not self.state.wants_show_alert(
+                                chat_id, ALERT_OPEN, record.get("movie_no") or self.config.movie_no, record.get("show_date")))
                             or not self.state.wants_movie(chat_id, record.get("movie_no") or self.config.movie_no)):
                         return key, chat_id, None
             try:
@@ -4737,7 +4971,7 @@ class Watcher(MovieWatcherMixin):
         ):
             remaining_records = []
             for item in group:
-                if self._is_operator_alert(item[1]["chat_id"], item[1]["category"]):
+                if item[1]["category"] == ALERT_CHANNEL_OPEN or self._is_operator_alert(item[1]["chat_id"], item[1]["category"]):
                     # One bounded attempt, then continue with subscribers even
                     # on a recipient-specific failure. Global 429 waits still
                     # stop every sender through the existing shared send gate.
@@ -4759,6 +4993,10 @@ class Watcher(MovieWatcherMixin):
                     changed = self.state.defer_pending_delivery(key, error.retry_at) or changed
                     continue
                 if error.recipient_gone:
+                    if chat_id == self.config.opening_channel_id:
+                        self.logger.error("채널 게시 거절: 채널 관리자·게시 권한을 확인하세요. 개인 알림은 유지합니다.")
+                        changed = self.state.remove_pending_delivery(key) or changed
+                        continue
                     self._drop_unreachable_subscriber(chat_id, error)
                     changed = True
                     continue
@@ -4776,6 +5014,8 @@ class Watcher(MovieWatcherMixin):
                     self.logger.warning("재전송 실패: %s", error)
                 continue
             changed = self.state.remove_pending_delivery(key) or changed
+            if chat_id == self.config.opening_channel_id:
+                self.logger.info("신규 오픈 채널 게시 성공")
             if not self._delivery_worker_running():
                 self.logger.info("재전송 성공: chat_id=%s", chat_id)
         if changed:
@@ -4824,14 +5064,16 @@ class Watcher(MovieWatcherMixin):
                 )
             )
 
-        lines.extend(["", "🎬 영화별 선택 인원"])
-        for movie in stats["movies"]:
+        lines.extend(["", "🎬 알림 대상: 용산 IMAX 모든 영화" if self.config.all_imax_movies else "🎬 영화별 선택 인원"])
+        for movie in (() if self.config.all_imax_movies else stats["movies"]):
             # Keep externally supplied titles on one line, without changing
             # the catalog or subscriber preferences.
             title = " ".join(str(movie["title"]).split())
             lines.append(f"• {title} ({movie['movie_no']}) — {movie['count']}명")
-        lines.append(f"• 선택한 영화 없음 — {stats['no_movie_selected']}명")
-        lines.append("※ 복수 선택은 영화마다 집계되어 합계가 전체 구독자 수보다 클 수 있습니다.")
+        if not self.config.all_imax_movies:
+            label = "전체 영화 (선택 제한 없음)" if self.config.optional_movie_picker else "선택한 영화 없음"
+            lines.append(f"• {label} — {stats['no_movie_selected']}명")
+            lines.append("※ 복수 선택은 영화마다 집계되어 합계가 전체 구독자 수보다 클 수 있습니다.")
         lines.append("※ 그룹·채널은 구성원 수가 아닌 구독 채팅 1개로 집계합니다.")
 
         lines.append("")
@@ -5544,7 +5786,7 @@ class Watcher(MovieWatcherMixin):
                     chat_id, label=label, chat_type=chat_type,
                     initial_movies=() if self.config.multi_movie_enabled else None,
                     initial_alert_mode=ALERT_MODE_OPEN_ONLY,
-                    welcome_pending=self.config.multi_movie_enabled and chat_type == "private",
+                    welcome_pending=self.config.multi_movie_enabled and not self.config.all_imax_movies and chat_type == "private",
                 )
                 state_changed = state_changed or added
                 subscribers_changed = subscribers_changed or added
@@ -5657,7 +5899,6 @@ class Watcher(MovieWatcherMixin):
                     "/start - 알림 구독\n"
                     "/stop - 알림 해지\n"
                     "/status - 현재 구독 및 설정 확인\n"
-                    "/movies - 알림 받을 영화 선택\n"
                     "/language - 한국어 또는 English 선택\n"
                     "/mode - 알림 종류 선택\n"
                     "/mode_all - 신규 오픈과 잔여 좌석 모두 받기\n"
@@ -5795,7 +6036,11 @@ class Watcher(MovieWatcherMixin):
             reply_markup = None
             if (command in {"/start", "/subscribe"}
                     and self.config.multi_movie_enabled and self.state.is_subscribed(chat_id)):
-                reply, reply_markup = self._movie_start_reply(chat_id, chat_type)
+                if self.config.all_imax_movies:
+                    reply = (public_welcome(self.state.language(chat_id), self.config) if added
+                             else self._public_reply("/status", chat_id, ""))
+                else:
+                    reply, reply_markup = self._movie_start_reply(chat_id, chat_type)
             else:
                 reply = self._public_reply(command, chat_id, reply)
             replies = (
@@ -5901,6 +6146,7 @@ class Watcher(MovieWatcherMixin):
         dates: Sequence[dt.date],
         errors: dict[dt.date, str],
         tally: "_CycleTally",
+        *, deadline: float | None = None,
     ) -> None:
         """Detect openings per date, optionally deferring seat work.
 
@@ -5929,7 +6175,8 @@ class Watcher(MovieWatcherMixin):
             try:
                 payload = (
                     self._recovery_payloads.pop(show_date)
-                    if prefetched else self.cgv.fetch_date(show_date)
+                    if prefetched else self.cgv.fetch_date(show_date, **(
+                        {"single_attempt": True, "deadline": deadline} if deadline is not None else {}))
                 )
             except FetchError as exc:
                 message = str(exc)
@@ -5943,19 +6190,25 @@ class Watcher(MovieWatcherMixin):
                     # the skipped dates; adding them here too would double them.
                     tally.rate_limited = True
                     tally.rate_limited_requests += 1
-                    self.logger.warning(
-                        "CGV HTTP 429 감지: 남은 일정 조회 %d일을 즉시 생략합니다.",
-                        len(dates) - index - 1,
-                    )
+                    if self.config.continuous_opening_scan:
+                        self.logger.warning("CGV HTTP 429 감지: 이번 주기의 연속 일정 조회를 즉시 중단합니다.")
+                    else:
+                        self.logger.warning(
+                            "CGV HTTP 429 감지: 남은 일정 조회 %d일을 즉시 생략합니다.",
+                            len(dates) - index - 1,
+                        )
                 elif "HTTP 403" in message:
                     # Stop this cycle after a forbidden response, then let the
                     # main loop retry after the configured polling interval.
                     tally.rate_limited = True
                     tally.forbidden_requests += 1
-                    self.logger.warning(
-                        "CGV HTTP 403 차단 감지: 남은 일정 조회 %d일을 즉시 생략합니다.",
-                        len(dates) - index - 1,
-                    )
+                    if self.config.continuous_opening_scan:
+                        self.logger.warning("CGV HTTP 403 감지: 이번 주기의 연속 일정 조회를 즉시 중단합니다.")
+                    else:
+                        self.logger.warning(
+                            "CGV HTTP 403 차단 감지: 남은 일정 조회 %d일을 즉시 생략합니다.",
+                            len(dates) - index - 1,
+                        )
             except Exception as exc:  # Keep a single malformed date from stopping the watcher.
                 errors[show_date] = f"예상하지 못한 조회 오류: {type(exc).__name__}"
                 if not self.dry_run:
@@ -5967,6 +6220,9 @@ class Watcher(MovieWatcherMixin):
                     self._mark_cgv_request_finished()
 
             if payload is None:
+                if self.config.continuous_opening_scan and not self.dry_run:
+                    self.state.record_failed_schedule_attempt(show_date, self.config.local_now())
+                    tally.dirty = True
                 self._flush_state(tally)
                 continue
             if not self.dry_run and self.state.clear_schedule_failure(show_date):
@@ -6006,6 +6262,7 @@ class Watcher(MovieWatcherMixin):
                 tally.bookable_movies[label] = tally.bookable_movies.get(label, 0) + 1
             if self.config.multi_movie_enabled and not self.dry_run:
                 self._observe_movies(show_date, sessions)
+            if self.config.multi_movie_enabled and not self.config.sitewide_rotation and not self.config.opening_channel_id and not self.dry_run:
                 watched = []
                 for session in sessions:
                     if self.state.anyone_wants_movie(session.movie_no):
@@ -6405,14 +6662,8 @@ class Watcher(MovieWatcherMixin):
                     self.config,
                     seat_snapshots=snapshots,
                 ):
-                    delivered, failed, total = self._broadcast_message(
-                        text,
-                        category=ALERT_OPEN,
-                        show_date=chunk_sessions[0].date,
-                        movie_no=chunk_sessions[0].movie_no or self.config.movie_no,
-                    )
+                    delivered, failed, total = self._publish_openings(text, chunk_sessions)
                     for session in chunk_sessions:
-                        self.state.mark_notified(session_keys[session], session)
                         verdicts[session_keys[session]] = (
                             "대기열·예매 오픈"
                             if self._delivery_worker_running()
@@ -6641,22 +6892,63 @@ class Watcher(MovieWatcherMixin):
             self.logger.info("드라이런: 신규 오픈 전용, 새 회차 %d개", len(new_sessions))
             return
         for text, chunk_sessions in message_chunks(new_sessions, self.config):
-            delivered, failed, total = self._broadcast_message(
-                text, category=ALERT_OPEN, show_date=chunk_sessions[0].date,
-                movie_no=chunk_sessions[0].movie_no or self.config.movie_no,
-            )
-            for session in chunk_sessions:
-                self.state.mark_notified(session.notification_key(
-                    site_no=self.config.site_no, movie_no=self.config.movie_no,
-                ), session)
+            delivered, failed, total = self._publish_openings(text, chunk_sessions)
             tally.new_sessions += len(chunk_sessions)
             tally.dirty = True
-            # The outbox is saved before these de-duplication records.
             self._flush_state(tally)
             self.logger.info(
                 "신규 오픈 전용: 새 회차 %d개, 대상 %d명, 접수/성공 %d명, 실패 %d명 (좌석 API 호출 없음)",
                 len(chunk_sessions), total, delivered, failed,
             )
+
+    def _scan_until_next_pin(self, plan: ScanPlan, errors: dict[dt.date, str],
+                             tally: _CycleTally, next_tick: float) -> tuple[list[dt.date], ScanPlan]:
+        # Reserve the post-response spacing before the next minute's first pin.
+        # Don't start a nearly-expired request just to use the last fraction of a slot.
+        finish_by = next_tick - self._cgv_spacing() - 0.25
+        attempted = []
+        queue = iter(plan.dates)
+        for_initial_trigger = plan.opening_phase == "independent"
+        while (day := next(queue, None)) is not None:
+            if tally.rate_limited:
+                break
+            core = day in plan.core_dates
+            if not core:
+                earliest = time.monotonic()
+                if self._last_cgv_request_finished_at is not None:
+                    earliest = max(earliest, self._last_cgv_request_finished_at + self._cgv_spacing())
+                if earliest + 1.5 > finish_by:
+                    break
+            self._scan_and_alert((day,), errors, tally, deadline=None if core else finish_by)
+            attempted.append(day)
+            if tally.rate_limited or self.dry_run:
+                continue
+            if day in plan.neighbor_dates or any(d == day for _, d in plan.gap_assignments):
+                self.state.mark_opening_scan_step(day, neighbors=plan.neighbor_dates, failed=day in errors,
+                                                 movies=[n for n, d in plan.gap_assignments if d == day])
+                tally.dirty = True
+                if day in plan.neighbor_dates:
+                    self._flush_state(tally)  # resume the one-off sweep after interruption
+            if for_initial_trigger and day == self.config.monthly_priority_date and self.state.opening_progress()[0]:
+                for_initial_trigger = False
+                after = self._plan_continuous_openings(sorted(plan.dates), cycle_core=plan.core_dates)
+                # The trigger can itself turn up in a gap after both leading
+                # dates. Reuse successful site schedules from earlier this tick.
+                for previous in attempted:
+                    if previous in after.neighbor_dates and previous not in errors:
+                        self.state.mark_opening_scan_step(previous, neighbors=after.neighbor_dates)
+                        tally.dirty = True
+                self._flush_state(tally)
+                remaining = tuple(d for d in after.dates if d not in attempted)
+                order = (*attempted, *remaining)
+                priority = tuple(d for d in attempted if d in plan.priority_dates) + tuple(
+                    d for d in remaining if d in after.priority_dates)
+                plan = dataclasses.replace(after, dates=order, priority_dates=priority,
+                                           monthly_rotation=tuple(d for d in order if d not in priority))
+                queue = iter(remaining)
+                self.logger.info("지정 영화 첫 오픈: 같은 주기 우선 조회로 전환 (%s)",
+                                 ", ".join(str(d) for d in after.priority_dates))
+        return attempted, plan
 
     def run_cycle(self) -> CycleResult:
         if self._cgv_recovery_blocks_scan():
@@ -6675,7 +6967,7 @@ class Watcher(MovieWatcherMixin):
         today = self.config.local_today()
         monthly = self.config.scan_mode == SCAN_MODE_MONTHLY
         plan = self._plan_scan(today)
-        if self.config.multi_movie_enabled and not self.state.movie_catalog_ready():
+        if self.config.multi_movie_enabled and not self.config.sitewide_rotation and not self.state.movie_catalog_ready():
             window = self.config.target_dates(today=today, frontier=self.state.frontier_date)
             plan = ScanPlan(dates=plan.priority_dates + tuple(d for d in window if d not in plan.priority_dates),
                             full_scan=True, priority_dates=plan.priority_dates, movie_targets=plan.movie_targets)
@@ -6710,6 +7002,7 @@ class Watcher(MovieWatcherMixin):
             "조회 시작: %s 모드, %d일 (%s~%s), 예매 열린 마지막 날 %s",
             (f"오픈일+{self.config.cursor_probe_days}일 제한"
              if self.config.scan_mode == SCAN_MODE_FRONTIER
+             else "한 달 연속 조회 후보" if self.config.continuous_opening_scan
              else "한 달 순환" if monthly
              else "전체" if plan.full_scan else "커서"),
             len(dates),
@@ -6717,7 +7010,19 @@ class Watcher(MovieWatcherMixin):
             max(dates).isoformat() if dates else "-",
             frontier.isoformat() if (frontier := self.state.frontier_date) else "미관측",
         )
-        if not plan.full_scan and plan.open_end is not None:
+        if self.config.continuous_opening_scan:
+            if plan.opening_phase:
+                self.logger.info("영화별 다음 상영일 먼저 조회: %s",
+                                 " → ".join(map(str, plan.core_dates)) or "감시 범위 내 대상 없음")
+            dates, plan = self._scan_until_next_pin(plan, errors, tally, cycle_started + self.config.poll_interval_seconds)
+            if plan.opening_phase:
+                phase = {"independent": "영화별 독립 감시", "neighbors": "첫 오픈 주변 날짜", "next": "영화별 다음 날·빈 날짜"}
+                self.logger.info("영화 우선 감시: %s | 우선 시도 순서: %s", phase[plan.opening_phase],
+                                 ", ".join(str(d) for d in dates if d in plan.priority_dates) or "-")
+            self.logger.info("월간 연속 조회: 우선 %d일, 일반 %d일 시도, %d일 이월, 경과 %.1f초",
+                             sum(d in plan.priority_dates for d in dates), sum(d not in plan.priority_dates for d in dates),
+                             len(plan.dates) - len(dates), time.monotonic() - cycle_started)
+        elif not plan.full_scan and plan.open_end is not None:
             probe_dates = [date for date in dates if date > plan.open_end]
             open_dates = [date for date in dates if date <= plan.open_end]
             self._scan_and_alert(probe_dates, errors, tally)
@@ -6797,7 +7102,10 @@ class Watcher(MovieWatcherMixin):
                 tally.dirty = tally.dirty or not self.dry_run
         self._cycle_index += 1
         if (self.config.multi_movie_enabled and not self.dry_run
-                and not self.state.movie_catalog_ready() and plan.full_scan
+                and not self.state.movie_catalog_ready()
+                and (plan.full_scan or (self.config.sitewide_rotation and all(
+                    day.isoformat() in self.state.data.get("movie_sessions", {})
+                    for day in self.config.target_dates(today=today, frontier=self.state.frontier_date))))
                 and not errors and tally.successful_dates == len(dates)):
             self.state.finish_movie_baseline()
             self.logger.info("영화 목록 초기 수집 완료: IMAX 영화 %d개, 기존 영화 발견 알림 생략", len(self.state.data["movie_catalog"]))
@@ -6922,7 +7230,7 @@ class Watcher(MovieWatcherMixin):
             schedule_skipped_dates=tally.schedule_skipped_dates,
             seat_detail_skipped=tally.seat_detail_skipped,
             requested_dates=len(dates),
-            full_scan=plan.full_scan,
+            full_scan=(len(dates) == len(plan.dates) if self.config.continuous_opening_scan else plan.full_scan),
             suppressed_closed=tally.suppressed_closed,
             deferred_rechecks_skipped=tally.deferred_rechecks_skipped,
             cgv_paused=cgv_paused,
@@ -7145,7 +7453,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             "조회 주기 분리: 신규 일정 %d초, 잔여좌석 회차별 최소 %d초; 신규 일정 우선, 미처리 좌석은 이월",
             config.poll_interval_seconds, config.seat_poll_interval_seconds,
         )
-    if config.multi_movie_enabled:
+    if config.all_imax_movies:
+        logger.info("전체 영화 알림: 영화 선택 없이 IMAX 신규 회차·취소표, 알림 종류와 필터는 유지")
+    elif config.optional_movie_picker:
+        logger.info("영화 선택: /movies 활성화, 미선택 시 전체 영화 · 선택 시 해당 영화만 발송. 극장 일정 조회 순서는 유지")
+    elif config.multi_movie_enabled:
         logger.info("다중 영화 운영: 극장별 일정 조회, IMAX만 추출, /movies 영화 선택 활성화 (최초 목록 %s)",
                     "완료" if watcher.state.movie_catalog_ready() else "수집 중")
     if config.seat_alert_sweet_only:
@@ -7154,6 +7466,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.info("신규 오픈 전용 운영: 일정 API만 조회, 좌석 API·취소표 알림 중단")
     else:
         logger.info("신규 오픈·잔여 좌석 운영: 좌석 API 403·429 대기는 일정 조회와 분리")
+    if config.opening_channel_id:
+        logger.info("신규 오픈 채널 연결 활성: 전체 영화 채널 우선 게시, 이후 개인 설정별 발송")
+    if config.continuous_opening_scan:
+        logger.info("월간 연속 감시 활성: 매 주기 지정일 먼저, 나머지는 오래된 조회부터. 응답 후 최소 %d초 · 403/429 중단 유지",
+                    watcher._cgv_spacing())
     if config.subscriptions_enabled:
         logger.info(
             "Telegram 명령은 CGV 조회와 별도로 %d초 간격으로 확인합니다.",
