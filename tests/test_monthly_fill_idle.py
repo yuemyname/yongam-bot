@@ -1,0 +1,114 @@
+import dataclasses
+import datetime as dt
+import logging
+from pathlib import Path
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+from test_watcher import make_config, _kst
+from watcher import Config, Watcher, FetchError, CgvClient
+
+
+class FillIdleTests(unittest.TestCase):
+    today = dt.date(2026, 11, 30)
+    pins = (dt.date(2026, 12, 16), dt.date(2026, 12, 21))
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.cfg = dataclasses.replace(make_config(Path(tmp.name)), monthly_fill_idle=True,
+            multi_movie_enabled=True, open_only_mode=True, scan_mode="monthly", dynamic_date_window=True,
+            monthly_priority_date=self.pins[0], monthly_priority_from=self.pins[1], poll_interval_seconds=60)
+        self.now = 1000.
+        self.base = _kst(self.today)
+        for mocker in (patch("watcher.time.monotonic", side_effect=lambda: self.now),
+                       patch("watcher.time.sleep", side_effect=self.advance),
+                       patch.object(Config,"local_now",side_effect=lambda: self.base+dt.timedelta(seconds=self.now-1000))):
+            mocker.start()
+            self.addCleanup(mocker.stop)
+        self.calls = []
+        self.fault = None
+        self.boot()
+
+    def advance(self, seconds):
+        assert seconds >= 0
+        self.now += seconds
+
+    def boot(self):
+        self.w = Watcher(self.cfg,logger=logging.getLogger("idle-month-test"))
+        self.w._delivery_worker_running = Mock(return_value=True)
+        self.w.telegram = Mock()
+        self.w.cgv = Mock()
+        def fetch(day, **options):
+            self.calls.append((day,self.now,options))
+            self.advance(.2)
+            if self.fault and self.fault[0] == day:
+                raise FetchError("HTTP " + str(self.fault[1]))
+            return {"data":[]}
+        self.w.cgv.fetch_date.side_effect = fetch
+
+    def test_pins_every_minute_and_stale_dates_fill_idle_time_without_bursts(self):
+        window = set(self.cfg.target_dates(today=self.today))
+        seen = []
+        for n in range(4):
+            self.now = 1000. + 60*n
+            index = len(self.calls)
+            result = self.w.run_cycle()
+            calls = self.calls[index:]
+            self.assertEqual([item[0] for item in calls[:2]],list(self.pins))
+            self.assertAlmostEqual(calls[0][1],1000.+60*n)
+            days = [item[0] for item in calls]
+            self.assertEqual(len(set(days)),len(days))
+            self.assertGreater(len(days),16)
+            self.assertEqual(result.successful_dates,len(days))
+            self.assertLess(1000.+60*(n+1)-self.now,7)
+            self.assertGreaterEqual(1000.+60*(n+1)-self.now,2)
+            self.assertEqual(result.failed_dates,0)
+            self.assertEqual(result.schedule_skipped_dates,0)
+            self.assertEqual(self.w.state.failed_schedule_dates(),())
+            self.assertTrue(all(o["single_attempt"] for _,_,o in calls[2:]))
+            seen.append(set(days))
+            if n:
+                self.assertEqual(seen[-1]|seen[-2],window)
+            self.boot()  # persisted ordering, not just a process-local cursor
+        for (_,start,_),(_,next_start,_) in zip(self.calls,self.calls[1:]):
+            self.assertGreaterEqual(next_start-start+1e-8,2.2)
+
+    def test_unchecked_first_then_oldest_real_attempt_even_after_errors(self):
+        a,b,c,d = [self.today+dt.timedelta(days=i) for i in range(4)]
+        self.w.state.data["movie_sessions"] = {
+            b.isoformat(): {"checked_at": "2026-11-30T09:00:00+09:00"},
+            c.isoformat(): {"checked_at": "2026-11-30T00:03:00+00:00"}}
+        self.w.state.record_failed_schedule_attempt(d,dt.datetime.fromisoformat("2026-11-30T00:02:00+00:00"))
+        self.assertEqual(self.w.state.least_recent_schedule_dates([d,c,b,a]),(a,b,d,c))
+
+    def test_stops_on_first_throttle_even_during_filler(self):
+        for code, priority in [(429, True), (429, False), (403, False)]:
+            with self.subTest(code=code,priority=priority):
+                self.calls.clear()
+                self.boot()
+                when = self.pins[0] if priority else self.w._plan_scan(self.today).monthly_rotation[0]
+                self.fault = (when,code)
+                result = self.w.run_cycle()
+                self.assertEqual(self.calls[-1][0],when)
+                self.assertEqual(result.rate_limited_requests, int(code==429))
+                self.assertEqual(result.forbidden_requests,int(code==403))
+                self.assertEqual(result.failed_dates,1)
+                self.assertEqual(result.requested_dates,len(self.calls))
+                self.w.cgv.fetch_seat_snapshot.assert_not_called()
+
+    def test_legacy_seat_mode_or_opt_out_keeps_budget(self):
+        for field in ("monthly_fill_idle","open_only_mode"):
+            w = Watcher(dataclasses.replace(self.cfg,**{field:False}),logger=logging.getLogger("idle-off"))
+            self.assertEqual(len(w._plan_scan(self.today).dates),16)
+
+    def test_bounded_request_restores_timeout_on_pooled_connection(self):
+        client = CgvClient(self.cfg)
+        conn = Mock()
+        conn.getresponse.return_value.status = 200
+        conn.getresponse.return_value.getheader.return_value = ""
+        with patch.object(client,"_connection_for",return_value=conn):
+            client._request("https://example.invalid/path",headers={},deadline=self.now+3,attempts=1)
+        self.assertEqual([c.args[0] for c in conn.sock.settimeout.call_args_list],[3,self.cfg.request_timeout_seconds])
+        self.assertEqual(conn.timeout,self.cfg.request_timeout_seconds)

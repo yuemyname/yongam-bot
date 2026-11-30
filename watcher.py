@@ -646,6 +646,7 @@ class Config:
     movie_selection_required: bool = False
     movie_selection_optional: bool = True
     opening_channel_id: str = ""
+    monthly_fill_idle: bool = False
     # Zero retains legacy combined scans. Positive values enable schedule-first
     # polling and a separate minimum interval for each showing's seat work.
     seat_poll_interval_seconds: int = 0
@@ -657,6 +658,11 @@ class Config:
     @property
     def sitewide_rotation(self) -> bool:
         return self.multi_movie_enabled and not self.movie_selection_required
+
+    @property
+    def continuous_opening_scan(self) -> bool:
+        return (self.monthly_fill_idle and self.sitewide_rotation and self.open_only_mode
+                and self.scan_mode == SCAN_MODE_MONTHLY)
 
     @property
     def optional_movie_picker(self) -> bool:
@@ -815,6 +821,7 @@ class Config:
             telegram_bot_token=token,
             telegram_chat_id=chat_id,
             opening_channel_id=opening_channel_id,
+            monthly_fill_idle=_parse_bool(value("MONTHLY_FILL_IDLE", "false"), name="MONTHLY_FILL_IDLE"),
             api_url=value("CGV_API_URL", DEFAULT_API_URL),
             seat_api_url=value("CGV_SEAT_API_URL", DEFAULT_SEAT_API_URL),
             booking_url=value("CGV_BOOKING_URL", DEFAULT_BOOKING_URL),
@@ -1596,7 +1603,8 @@ class CgvClient:
                 pass
 
     def _request(
-        self, url: str, *, headers: Mapping[str, str], attempts: int = 2
+        self, url: str, *, headers: Mapping[str, str], attempts: int = 2,
+        deadline: float | None = None,
     ) -> tuple[int, bytes, str, str, dict[str, str]]:
         parsed = urllib.parse.urlsplit(url)
         target = urllib.parse.urlunsplit(("", "", parsed.path or "/", parsed.query, ""))
@@ -1605,6 +1613,15 @@ class CgvClient:
             connection = self._connection_for(url)
             capture = self._wire_trace.begin(connection, url)
             try:
+                if deadline is not None:
+                    # Budget only optional date requests. Restore normal socket and
+                    # connection timeouts before a priority request reuses the connection.
+                    timeout = min(self.config.request_timeout_seconds, deadline - time.monotonic())
+                    if timeout <= 0:
+                        raise TimeoutError("일반 날짜 조회 시간 예산 종료")
+                    connection.timeout = timeout
+                    if connection.sock is not None:
+                        connection.sock.settimeout(timeout)
                 connection.request("GET", target, headers=dict(headers))
                 response = connection.getresponse()
                 body = response.read(5_000_001)
@@ -1630,13 +1647,17 @@ class CgvClient:
                 if attempt + 1 < attempts:
                     continue
             finally:
+                if deadline is not None:
+                    connection.timeout = self.config.request_timeout_seconds
+                    if connection.sock is not None:
+                        connection.sock.settimeout(connection.timeout)
                 if capture is not None:
                     capture.close()
         assert last_error is not None
         raise last_error
 
     def _get_json(
-        self, url: str, *, referer: str, single_attempt: bool = False
+        self, url: str, *, referer: str, single_attempt: bool = False, deadline: float | None = None
     ) -> Any:
         headers = {
             "Accept": "application/json",
@@ -1651,7 +1672,8 @@ class CgvClient:
         try:
             for redirect_count in range(4):
                 status, body, content_type, location, diagnostics = self._request(
-                    current_url, headers=headers, attempts=1 if single_attempt else 2
+                    current_url, headers=headers, attempts=1 if single_attempt else 2,
+                    **({"deadline": deadline} if deadline is not None else {}),
                 )
                 if status not in {301, 302, 303, 307, 308}:
                     break
@@ -1705,7 +1727,7 @@ class CgvClient:
             raise FetchError("CGV 응답을 JSON으로 해석할 수 없습니다.") from exc
 
     def fetch_date(
-        self, show_date: dt.date, *, single_attempt: bool = False
+        self, show_date: dt.date, *, single_attempt: bool = False, deadline: float | None = None
     ) -> Any:
         if self.config.multi_movie_enabled:
             query = urllib.parse.urlencode({
@@ -1717,6 +1739,7 @@ class CgvClient:
                 f"https://cgv.co.kr/api/v1/booking/searchMovScnInfo?{query}",
                 referer="https://cgv.co.kr/cnm/movieBook/cinema",
                 single_attempt=single_attempt,
+                **({"deadline": deadline} if deadline is not None else {}),
             )
             if (not isinstance(payload, dict) or payload.get("statusCode") != 0
                     or not isinstance(payload.get("data"), list)):
@@ -2697,6 +2720,34 @@ class StateStore(MovieStateMixin):
                 except ValueError:
                     continue
             return tuple(sorted(dates))
+
+    def least_recent_schedule_dates(self, dates: Sequence[dt.date]) -> tuple[dt.date, ...]:
+        """Use real saved observations across restarts; unseen days sort first.
+
+        Failed requests count as attempts (not successes) for fair scheduling.
+        Skipping a date for lack of time does not advance it.
+        """
+        with self._lock:
+            cache = self.data.get("movie_sessions", {})
+            failures = self.data.get("failed_schedule_dates", {})
+            def order(day):
+                key = day.isoformat()
+                stamps = [cache.get(key, {}).get("checked_at"), failures.get(key, {}).get("last_attempt_at")]
+                valid = []
+                for stamp in stamps:
+                    try:
+                        parsed = dt.datetime.fromisoformat(stamp)
+                        if parsed.tzinfo is not None:
+                            valid.append(parsed.timestamp())
+                    except (TypeError, ValueError):
+                        pass
+                return max(valid, default=float("-inf")), day
+            return tuple(sorted(dates, key=order))
+
+    def record_failed_schedule_attempt(self, day: dt.date, now: dt.datetime) -> None:
+        with self._lock:
+            self.note_schedule_failure(day)
+            self.data["failed_schedule_dates"][day.isoformat()]["last_attempt_at"] = now.isoformat()
 
     def pending_deliveries(self) -> tuple[tuple[str, dict[str, Any]], ...]:
         """Return a stable copy so Telegram calls happen outside the state lock."""
@@ -4190,6 +4241,10 @@ class Watcher(MovieWatcherMixin):
                 pins = tuple(d for d in window if d in (
                     self.config.monthly_priority_date, self.config.monthly_priority_from))
                 rest = [d for d in window if d not in pins]
+                if self.config.continuous_opening_scan:
+                    page = self.state.least_recent_schedule_dates(rest)
+                    return ScanPlan(pins + page, full_scan=False, window_end=window[-1],
+                                    priority_dates=pins, monthly_rotation=page)
                 last = self.state.monthly_last_date()
                 if last is not None:
                     rest = [d for d in rest if d > last] + [d for d in rest if d <= last]
@@ -4413,9 +4468,14 @@ class Watcher(MovieWatcherMixin):
         if self._last_cgv_request_finished_at is None:
             return
         elapsed = time.monotonic() - self._last_cgv_request_finished_at
-        remaining = self.config.cgv_request_spacing_seconds - elapsed
+        remaining = self._cgv_spacing() - elapsed
         if remaining > 0:
             time.sleep(remaining)
+
+    def _cgv_spacing(self) -> int:
+        if self.config.continuous_opening_scan:
+            return max(2, self.config.cgv_request_spacing_seconds)
+        return self.config.cgv_request_spacing_seconds
 
     def _mark_cgv_request_finished(self) -> None:
         self._last_cgv_request_finished_at = time.monotonic()
@@ -6028,6 +6088,7 @@ class Watcher(MovieWatcherMixin):
         dates: Sequence[dt.date],
         errors: dict[dt.date, str],
         tally: "_CycleTally",
+        *, deadline: float | None = None,
     ) -> None:
         """Detect openings per date, optionally deferring seat work.
 
@@ -6056,7 +6117,8 @@ class Watcher(MovieWatcherMixin):
             try:
                 payload = (
                     self._recovery_payloads.pop(show_date)
-                    if prefetched else self.cgv.fetch_date(show_date)
+                    if prefetched else self.cgv.fetch_date(show_date, **(
+                        {"single_attempt": True, "deadline": deadline} if deadline is not None else {}))
                 )
             except FetchError as exc:
                 message = str(exc)
@@ -6070,19 +6132,25 @@ class Watcher(MovieWatcherMixin):
                     # the skipped dates; adding them here too would double them.
                     tally.rate_limited = True
                     tally.rate_limited_requests += 1
-                    self.logger.warning(
-                        "CGV HTTP 429 감지: 남은 일정 조회 %d일을 즉시 생략합니다.",
-                        len(dates) - index - 1,
-                    )
+                    if self.config.continuous_opening_scan:
+                        self.logger.warning("CGV HTTP 429 감지: 이번 주기의 연속 일정 조회를 즉시 중단합니다.")
+                    else:
+                        self.logger.warning(
+                            "CGV HTTP 429 감지: 남은 일정 조회 %d일을 즉시 생략합니다.",
+                            len(dates) - index - 1,
+                        )
                 elif "HTTP 403" in message:
                     # Stop this cycle after a forbidden response, then let the
                     # main loop retry after the configured polling interval.
                     tally.rate_limited = True
                     tally.forbidden_requests += 1
-                    self.logger.warning(
-                        "CGV HTTP 403 차단 감지: 남은 일정 조회 %d일을 즉시 생략합니다.",
-                        len(dates) - index - 1,
-                    )
+                    if self.config.continuous_opening_scan:
+                        self.logger.warning("CGV HTTP 403 감지: 이번 주기의 연속 일정 조회를 즉시 중단합니다.")
+                    else:
+                        self.logger.warning(
+                            "CGV HTTP 403 차단 감지: 남은 일정 조회 %d일을 즉시 생략합니다.",
+                            len(dates) - index - 1,
+                        )
             except Exception as exc:  # Keep a single malformed date from stopping the watcher.
                 errors[show_date] = f"예상하지 못한 조회 오류: {type(exc).__name__}"
                 if not self.dry_run:
@@ -6094,6 +6162,9 @@ class Watcher(MovieWatcherMixin):
                     self._mark_cgv_request_finished()
 
             if payload is None:
+                if self.config.continuous_opening_scan and not self.dry_run:
+                    self.state.record_failed_schedule_attempt(show_date, self.config.local_now())
+                    tally.dirty = True
                 self._flush_state(tally)
                 continue
             if not self.dry_run and self.state.clear_schedule_failure(show_date):
@@ -6772,6 +6843,26 @@ class Watcher(MovieWatcherMixin):
                 len(chunk_sessions), total, delivered, failed,
             )
 
+    def _scan_until_next_pin(self, plan: ScanPlan, errors: dict[dt.date, str],
+                             tally: _CycleTally, next_tick: float) -> list[dt.date]:
+        # Reserve the post-response spacing before the next minute's first pin.
+        # Don't start a nearly-expired request just to use the last fraction of a slot.
+        finish_by = next_tick - self._cgv_spacing() - 0.25
+        attempted = []
+        for day in plan.dates:
+            if tally.rate_limited:
+                break
+            priority = day in plan.priority_dates
+            if not priority:
+                earliest = time.monotonic()
+                if self._last_cgv_request_finished_at is not None:
+                    earliest = max(earliest, self._last_cgv_request_finished_at + self._cgv_spacing())
+                if earliest + 1.5 > finish_by:
+                    break
+            self._scan_and_alert((day,), errors, tally, deadline=None if priority else finish_by)
+            attempted.append(day)
+        return attempted
+
     def run_cycle(self) -> CycleResult:
         if self._cgv_recovery_blocks_scan():
             return CycleResult(0, 0, 0, 0, cgv_paused=True)
@@ -6824,6 +6915,7 @@ class Watcher(MovieWatcherMixin):
             "조회 시작: %s 모드, %d일 (%s~%s), 예매 열린 마지막 날 %s",
             (f"오픈일+{self.config.cursor_probe_days}일 제한"
              if self.config.scan_mode == SCAN_MODE_FRONTIER
+             else "한 달 연속 조회 후보" if self.config.continuous_opening_scan
              else "한 달 순환" if monthly
              else "전체" if plan.full_scan else "커서"),
             len(dates),
@@ -6831,7 +6923,12 @@ class Watcher(MovieWatcherMixin):
             max(dates).isoformat() if dates else "-",
             frontier.isoformat() if (frontier := self.state.frontier_date) else "미관측",
         )
-        if not plan.full_scan and plan.open_end is not None:
+        if self.config.continuous_opening_scan:
+            dates = self._scan_until_next_pin(plan, errors, tally, cycle_started + self.config.poll_interval_seconds)
+            self.logger.info("월간 연속 조회: 우선 %d일, 일반 %d일 시도, %d일 이월, 경과 %.1f초",
+                             sum(d in plan.priority_dates for d in dates), sum(d not in plan.priority_dates for d in dates),
+                             len(plan.dates) - len(dates), time.monotonic() - cycle_started)
+        elif not plan.full_scan and plan.open_end is not None:
             probe_dates = [date for date in dates if date > plan.open_end]
             open_dates = [date for date in dates if date <= plan.open_end]
             self._scan_and_alert(probe_dates, errors, tally)
@@ -7039,7 +7136,7 @@ class Watcher(MovieWatcherMixin):
             schedule_skipped_dates=tally.schedule_skipped_dates,
             seat_detail_skipped=tally.seat_detail_skipped,
             requested_dates=len(dates),
-            full_scan=plan.full_scan,
+            full_scan=(len(dates) == len(plan.dates) if self.config.continuous_opening_scan else plan.full_scan),
             suppressed_closed=tally.suppressed_closed,
             deferred_rechecks_skipped=tally.deferred_rechecks_skipped,
             cgv_paused=cgv_paused,
@@ -7277,6 +7374,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.info("신규 오픈·잔여 좌석 운영: 좌석 API 403·429 대기는 일정 조회와 분리")
     if config.opening_channel_id:
         logger.info("신규 오픈 채널 연결 활성: 전체 영화 채널 우선 게시, 이후 개인 설정별 발송")
+    if config.continuous_opening_scan:
+        logger.info("월간 연속 감시 활성: 매 주기 지정일 먼저, 나머지는 오래된 조회부터. 응답 후 최소 %d초 · 403/429 중단 유지",
+                    watcher._cgv_spacing())
     if config.subscriptions_enabled:
         logger.info(
             "Telegram 명령은 CGV 조회와 별도로 %d초 간격으로 확인합니다.",

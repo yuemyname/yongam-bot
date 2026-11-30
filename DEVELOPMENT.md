@@ -391,6 +391,7 @@ Mac이 잠자기 상태이거나 덮개가 닫혀 있으면 감시가 중단될 
 | `SEAT_RECHECK_ROTATE_CYCLES` | `5` | 순환 구간을 몇 주기에 걸쳐 한 바퀴 돌지 |
 | `PENDING_DELIVERY_MAX_ATTEMPTS` | `30` | 전송 실패 재시도를 몇 번까지 할지 |
 | `SCAN_MODE` | 코드 기본 `cursor`, 운영 `monthly` | `monthly`: 한 달 순환 / `frontier`: 마지막 관측일+N까지만 / `cursor`: 주기적 전체 조회 / `full`: 매번 전체 조회 |
+| `MONTHLY_FILL_IDLE` | 기본 false, 운영 true | 월간·극장 전체·신규 오픈 전용 모드에서만 적용. 고정일 먼저, 남는 시간에는 한 달 범위에서 미조회→마지막 시도가 오래된 날짜 순. 응답 후 적어도 2초 간격, 병렬 호출 없음. 다음 주기 직전에는 응답·간격 여유가 있는 경우에만 한 번 요청하며 이월은 실패로 기록하지 않습니다. 403/429 중단 및 대기는 기존과 같습니다. false면 종전의 주기당 16일 순환. |
 | `CURSOR_PROBE_DAYS` | 코드 기본 `3`, 운영 `5` | `frontier`의 범위 끝 / `cursor`의 우선 조회 일수 |
 | `CURSOR_EXPANSION_DAYS` | `21` | 신규 오픈 감지 후 이어서 조회할 최대 일수(안전장치) |
 | `FULL_SCAN_EVERY_CYCLES` | `10` | `cursor` 모드에서도 전체를 조회하는 주기 |
