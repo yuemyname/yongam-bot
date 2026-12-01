@@ -1463,7 +1463,7 @@ class BookingOpenWithoutSeatDetailTests(unittest.TestCase):
             self.assertEqual(requests_while_sold_out, [])
             self.assertEqual(result.new_sessions, 1)
             self.assertEqual(len(announced), 3)
-            self.assertIn("0/624석 (매진 · 취소표 나오면 알림)", announced[0][1])
+            self.assertRegex(announced[0][1], r"(?m)^• \d{2}:\d{2} - 0/624석$")
             self.assertEqual(
                 sorted(chat for chat, _text in sent),
                 ["2매이상", "기본", "명당"],
@@ -4766,7 +4766,7 @@ class WatcherIntegrationTests(unittest.TestCase):
             self.assertIn("📅 상영일: 2026-08-26 (수)", sent_messages[0])
             self.assertIn("━━━━━━━━━━━━━━━━━━━━", sent_messages[0])
             self.assertIn(
-                "상영 시작시간 14:30 — 100/624석",
+                "• 14:30 - 100/624석",
                 sent_messages[0],
             )
             # No seat map is read for a booking-open alert, so it carries the

@@ -10,6 +10,26 @@ import dataclasses
 import datetime as dt
 import re
 
+DOOMSDAY_MOVIE_NO = "30001943"
+YONGSAN_CHANNEL_URL = "https://t.me/cgvimax"
+
+
+def channel_guide(lang, config):
+    if config.site_no != "0013" or not config.opening_channel_id:
+        return ""
+    return choose(lang,
+        "📢 용아맥 채널\n채널에서는 영화를 따로 고를 수 없고, 용산 IMAX에서 예매가 열리는 모든 영화의 알림을 받아요. "
+        "채널에 먼저 게시하므로 개인 봇 알림보다 먼저 받아볼 수 있어요.",
+        "📢 Yongsan IMAX channel\nThe channel covers booking openings for every film at Yongsan IMAX. "
+        "You can’t filter by film there. We post to the channel first, so its alerts may reach you before the bot’s personal alerts."
+    ) + "\n" + YONGSAN_CHANNEL_URL
+
+
+def regular_opening_note(lang):
+    return choose(lang,
+        "둠스데이 첫 오픈은 다른 영화만 골라도 한 번 알려드려요. ‘수신 안 함’이거나 신규 오픈·상영 요일 설정과 맞지 않으면 보내지 않아요. 이후 일반관도 받으려면 /movies 에서 ‘전체 영화’ 또는 둠스데이를 선택하세요. 채널에도 일반관 오픈을 게시해요.",
+        "Doomsday’s first opening is included even if you chose other films, unless movie alerts are off. Opening-alert and show-day settings still apply. For later standard-screen openings, choose All films or Doomsday in /movies, or follow the channel.")
+
 
 def choose(lang, ko, en):
     return en if lang == "en" else ko
@@ -17,8 +37,16 @@ def choose(lang, ko, en):
 
 def optional_movie_rule(lang):
     return choose(lang,
-        "영화를 고르면 선택한 영화만 알려드려요. 아무것도 고르지 않거나 마지막 선택을 해제하면 모든 용산 IMAX 영화가 대상이에요.",
-        "Choose one or more films to receive alerts only for those films. With no films selected (including after removing the last one), all Yongsan IMAX films are covered.")
+        "‘전체 영화’는 앞으로 추가될 영화도 포함해요. 원하는 영화만 받으려면 제목을 누르세요. ‘수신 안 함’은 구독을 유지하고 개인 영화 알림만 꺼요. 처음 구독하거나 마지막 개별 영화 선택을 해제하면 기본값은 ‘용산 IMAX 모든 영화’예요.",
+        "All films includes future additions. Tap titles to follow specific films. No movie alerts keeps your subscription but mutes personal movie alerts. The default, also used after removing your last title, is all Yongsan IMAX films.")
+
+
+def movie_scope_label(lang, scope):
+    return choose(lang, *{
+        "all": ("전체 영화", "All films"),
+        "none": ("수신 안 함", "No movie alerts"),
+        "default": ("기본 · 용산 IMAX 모든 영화", "Default · All Yongsan IMAX films"),
+    }[scope])
 
 
 def _movie_summary_chunks(header, blocks, limit=4000):
@@ -55,6 +83,7 @@ def _movie_summary_chunks(header, blocks, limit=4000):
 
 
 class MovieStateMixin:
+    doomsday_regular = False
     all_imax_movies = False
     optional_movie_picker = False
     def configure_movies(self, movie_no, movie_label):
@@ -102,6 +131,21 @@ class MovieStateMixin:
                 record["opened"] = True
                 return True
         return False
+
+    def configure_doomsday_debut(self):
+        """Migrate before the first observation: an old opening is never a new debut."""
+        if not self.doomsday_regular:
+            return
+        with self._lock:
+            flag = "yongsan_doomsday_debut_handled"
+            if flag not in self.data:
+                self.data[flag] = (
+                    any(key.startswith(f"0013:{DOOMSDAY_MOVIE_NO}:") for key in self.data["notified"])
+                    or any(key.startswith("0013:") and rec.get("latest", {}).get(DOOMSDAY_MOVIE_NO)
+                           for key, rec in self.data.get("opening_watches", {}).items())
+                )
+            if type(self.data[flag]) is not bool:
+                raise RuntimeError("Invalid persisted Doomsday debut state")
 
     def observed_movie_dates(self):
         with self._lock:
@@ -169,14 +213,21 @@ class MovieStateMixin:
                 return ()  # Corrupt preferences must not broaden subscriptions.
             return tuple(x for x in selected if isinstance(x, str) and re.fullmatch(r"[0-9]{1,20}", x))
 
-    def wants_movie(self, chat_id, movie_no):
-        if self.all_imax_movies or not movie_no:
-            return True
+    def movie_scope(self, chat_id):
+        """Old unconfigured chats stay IMAX-only until they explicitly choose All films."""
         with self._lock:
             record = self.data["subscribers"].get(str(chat_id))
-            if self.optional_movie_picker and isinstance(record, dict) and record.get("movies", []) == []:
-                return True
-            return movie_no in self.selected_movies(chat_id)
+            if self.optional_movie_picker and isinstance(record, dict):
+                if "movie_scope" in record:
+                    return "all" if record["movie_scope"] == "all" else "none"
+                if record.get("movies", []) == []:
+                    return "default"
+            return "selected"
+
+    def wants_movie(self, chat_id, movie_no):
+        scope = self.movie_scope(chat_id)
+        return scope != "none" and (self.all_imax_movies or not movie_no or scope in {"all", "default"}
+                                    or movie_no in self.selected_movies(chat_id))
 
     def anyone_wants_movie(self, movie_no):
         return any(self.wants_movie(c, movie_no) for c in self.subscriber_ids())
@@ -185,6 +236,25 @@ class MovieStateMixin:
         with self._lock:
             value = self.data["subscribers"].get(str(chat_id), {}).get("movie_revision", 0)
             return value if type(value) is int and value >= 0 else 0
+
+    def set_movie_scope(self, chat_id, scope):
+        if scope not in {"all", "none"} or not self.optional_movie_picker:
+            return False
+        with self._lock:
+            chat = str(chat_id)
+            record = self.data["subscribers"].get(chat)
+            if not isinstance(record, dict) or record.get("movie_scope") == scope:
+                return False
+            record.update(movie_scope=scope, movies=[], movie_revision=self.movie_revision(chat) + 1)
+            # Never clear commands, service notices, other chats or the channel.
+            cancel = {"movie_summary"}
+            if scope == "none":
+                cancel.update({"open", "movie", "seats", "seats_sweet", "seats_unclassified"})
+            pending = self.data["pending_deliveries"]
+            for key, item in list(pending.items()):
+                if item.get("chat_id") == chat and item.get("category") in cancel:
+                    del pending[key]
+            return True
 
     def select_movie(self, chat_id, movie_no, enabled):
         with self._lock:
@@ -195,6 +265,7 @@ class MovieStateMixin:
             if (movie_no in selected) == enabled:
                 return False
             selected.add(movie_no) if enabled else selected.discard(movie_no)
+            record.pop("movie_scope", None)
             record["movies"] = sorted(selected)
             record["movie_revision"] = self.movie_revision(chat_id) + 1
             if not enabled:
@@ -202,7 +273,9 @@ class MovieStateMixin:
                 for key, delivery in list(pending.items()):
                     if (delivery.get("chat_id") == str(chat_id)
                             and delivery.get("category") in {"open", "seats", "seats_sweet", "seats_unclassified", "movie_summary"}
-                            and (delivery.get("category") == "movie_summary" or selected or not self.optional_movie_picker)
+                            and not delivery.get("doomsday_debut")
+                            and (delivery.get("category") == "movie_summary" or delivery.get("explicit_movie_only")
+                                 or selected or not self.optional_movie_picker)
                             and (delivery.get("movie_no") or self.default_movie_no) == movie_no):
                         del pending[key]
             return True
@@ -212,6 +285,9 @@ class MovieStateMixin:
             catalog = copy.deepcopy(self.data.get("movie_catalog", {}))
             default = getattr(self, "default_movie_no", "30001323")
             catalog.setdefault(default, {"title": getattr(self, "default_movie_label", "오디세이"), "first_seen": "", "last_seen": ""})
+            if self.doomsday_regular:
+                # Selectable before opening, without fabricating an observation.
+                catalog.setdefault(DOOMSDAY_MOVIE_NO, {"title": "어벤져스: 둠스데이", "first_seen": "", "last_seen": ""})
             return catalog
 
     def movie_catalog_ready(self):
@@ -259,7 +335,7 @@ class MovieWatcherMixin:
             self.state.save()
         self._delivery_wake_event.set()
 
-    def _movie_menu(self, chat_id, page=0):
+    def _movie_menu(self, chat_id, page=0, *, include_notes=True):
         lang = self.state.language(chat_id)
         catalog = self.state.movie_catalog()
         selected = set(self.state.selected_movies(chat_id))
@@ -277,8 +353,12 @@ class MovieWatcherMixin:
         if nav:
             keyboard.append(nav)
         titles = ", ".join(catalog.get(n, {}).get("title", n) for n in sorted(selected)) or choose(lang, "없음", "None")
-        if self.config.optional_movie_picker and not selected:
-            titles = choose(lang, "용산 IMAX 모든 영화", "All Yongsan IMAX films")
+        if self.config.optional_movie_picker:
+            scope = self.state.movie_scope(chat_id)
+            keyboard.insert(0, [{"text": ("✅ " if scope == option else "") + movie_scope_label(lang, option),
+                                 "callback_data": f"ms:{option}:{revision}"} for option in ("all", "none")])
+            if scope != "selected":
+                titles = movie_scope_label(lang, scope)
         text = choose(lang,
             f"🎬 알림 받을 영화 선택 ({page+1}/{max(1,(len(movies)+7)//8)})\n✅ 선택됨 · 버튼을 눌러 추가/해제 (복수 선택)\n\n현재: {titles}",
             f"🎬 Choose movies ({page+1}/{max(1,(len(movies)+7)//8)})\n✅ Selected · Tap to add/remove (multiple allowed)\n\nCurrent: {titles}")
@@ -287,7 +367,15 @@ class MovieWatcherMixin:
             "New discoveries are announced but not selected automatically. Opening/seat alerts only cover selected movies.\nThe catalog includes previously observed movies. Select one to see cached upcoming showings."))
         if not self.state.movie_catalog_ready():
             text += choose(lang, "\n⏳ 최초 영화 목록 수집 중입니다.", "\n⏳ Building the initial catalog.")
-        return text[:3500], {"inline_keyboard": keyboard}
+        guide = channel_guide(lang, self.config)
+        if guide:
+            keyboard.append([{"text": choose(lang, "📢 용아맥 채널 열기", "📢 Open Yongsan IMAX channel"),
+                              "url": YONGSAN_CHANNEL_URL}])
+        notes = ([guide, regular_opening_note(lang) if self.config.doomsday_regular else ""]
+                 if include_notes else [])
+        suffix = "".join("\n\n" + note for note in notes if note)
+        room = 3500 * 2 - len(suffix.encode("utf-16-le"))
+        return text.encode("utf-16-le")[:room].decode("utf-16-le", errors="ignore") + suffix, {"inline_keyboard": keyboard}
 
     def _handle_movie_command(self, chat_id, chat_type, command, argument):
         lang = self.state.language(chat_id)
@@ -344,7 +432,7 @@ class MovieWatcherMixin:
             mode_labels["seats"] = ("받지 않음 (취소표 중단)", "Off (seat alerts disabled)")
         intro += choose(lang, f"🔔 알림 종류: {mode_labels[mode][0]}\n\n",
                         f"🔔 Alerts: {mode_labels[mode][1]}\n\n")
-        menu, markup = self._movie_menu(chat_id)
+        menu, markup = self._movie_menu(chat_id, include_notes=False)  # footer includes the shared notes
         footer = choose(lang,
             "\n\n/movies — 영화 선택 다시 열기\n/status — 현재 설정\n/mode — 알림 종류 선택\n/desc — 자세한 사용법\n/language — 한국어 / English",
             "\n\n/movies — Reopen movie selection\n/status — Current settings\n/mode — Choose alert types\n/desc — Full guide\n/language — 한국어 / English")
@@ -382,18 +470,23 @@ class MovieWatcherMixin:
             self._handle_movie_command(chat_id, "private", "/language", data.split(":")[1])
             return
         if self.config.all_imax_movies:
-            if data.startswith(("mv:", "mp:")):
+            if data.startswith(("mv:", "mp:", "ms:")):
                 self._handle_movie_command(chat_id, "private", "/movies", "")
             return
         if not self.config.multi_movie_enabled or not self.state.is_subscribed(chat_id):
             return
         match = re.fullmatch(r"mv:([0-9]{1,20}):([01])(?::([0-9]{1,12}))?", data)
         page_match = re.fullmatch(r"mp:([0-9]{1,5})", data)
-        if not match and not page_match:
+        scope_match = self.config.optional_movie_picker and re.fullmatch(r"ms:(all|none):([0-9]{1,12})", data)
+        if not match and not page_match and not scope_match:
             return
         with self.state._lock:
             selected = False
-            if match and (match[3] is None or int(match[3]) == self.state.movie_revision(chat_id)):
+            revision = self.state.movie_revision(chat_id)
+            if scope_match and int(scope_match[2]) == revision:
+                self.state.set_movie_scope(chat_id, scope_match[1])
+            if match and ((match[3] is None and (not self.config.optional_movie_picker or not revision))
+                          or (match[3] is not None and int(match[3]) == revision)):
                 changed = self.state.select_movie(chat_id, match[1], match[2] == "1")
                 if changed and match[2] == "1":
                     self._queue_movie_selection_result(chat_id, match[1])
@@ -445,7 +538,8 @@ class MovieWatcherMixin:
             for session in sessions:
                 remaining = (choose(lang, f"{session.remaining_seats}석", f"{session.remaining_seats} seats")
                              if session.remaining_seats is not None else choose(lang, "미확인", "Unknown"))
-                lines.append(f"{session.start_time} - {remaining}")
+                room = f" · {session.room_label}" if session.regular_room else ""
+                lines.append(f"{session.start_time} - {remaining}{room}")
             # All showings of this movie/date share the same booking URL.
             lines.append(self._booking_url(sessions[0], self.config))
             blocks.append("\n".join(lines))
@@ -468,12 +562,13 @@ class MovieWatcherMixin:
             scope_note = choose(lang, "신규 오픈은 알림 종류·요일만 적용합니다. 날짜·시간·좌석 조건은 취소표에만 적용합니다.", "Opening alerts use mode and show days only. Date, time and seat filters apply only to seat alerts.") if all_films else choose(lang, "새 영화는 발견 안내만 보내며 자동 구독되지 않습니다. 신규 오픈은 선택 영화·알림 종류·요일만 적용하고 좌석·날짜·시간 제한은 무시합니다.", "New movies are announced, not automatically selected. Opening alerts use movie, mode and weekday settings only; seat/date/time restrictions do not apply.")
             mode = self.state.alert_mode(chat_id)
             if self.config.optional_movie_picker:
-                if not self.state.selected_movies(chat_id):
-                    movie_line = choose(lang, "용산 IMAX 모든 영화", "All Yongsan IMAX films")
+                scope = self.state.movie_scope(chat_id)
+                if scope != "selected":
+                    movie_line = movie_scope_label(lang, scope)
                 scope_note = optional_movie_rule(lang)
             days = self.state.show_day_selection(chat_id)
             if self.config.optional_movie_picker and self.config.open_only_mode:
-                enabled = mode != "seats"
+                enabled = mode != "seats" and scope != "none"
                 text = choose(lang,
                     f"✅ 용산 IMAX 알림 구독 중\n🎬 알림 대상: {movie_line}\n신규 오픈 알림: {'받음' if enabled else '받지 않음'}\n상영 요일: {'토·일' if days == 'weekend' else '모든 요일'}",
                     f"✅ Subscribed to Yongsan IMAX alerts\n🎬 Movies: {movie_line}\nOpening alerts: {'On' if enabled else 'Off'}\nShow days: {'Sat/Sun' if days == 'weekend' else 'Every day'}")
@@ -543,6 +638,10 @@ EN_SETTINGS = (
 
 def _public_service_notes(lang, config):
     notes = []
+    if guide := channel_guide(lang, config):
+        notes.append(guide)
+    if config.doomsday_regular:
+        notes.append(regular_opening_note(lang))
     if config.open_only_mode:
         notes.append(choose(lang,
             "⚠️ 현재 신규 오픈 전용 운영 중입니다. 잔여좌석 조회·알림은 중단되어 있습니다. 기존 '잔여좌석만' 구독자의 신규 오픈 수신 설정: /mode_open",
@@ -710,8 +809,11 @@ def localize_alert(text, language):
     }
     result = []
     for line in text.splitlines():
-        if line == "🎟️ CGV 예매 오픈 감지": line = "🎟️ CGV booking opened"
+        if line in ("🎟️ CGV 예매 오픈 감지", "🎟️ CGV 예매 오픈 감지 [IMAX]", "🎟️ CGV 예매 오픈 감지 [일반관]"):
+            line = line.replace("CGV 예매 오픈 감지", "CGV booking opened").replace("[일반관]", "[Standard]")
         elif line == "💺 CGV 예매 가능 좌석": line = "💺 CGV available seats"
+        elif re.fullmatch(r"• \d{1,2}:\d{2} - (?:\d+|\?)/(?:\d+|\?)석", line):
+            line = line[:-1] + " seats"
         elif line.startswith("📅 상영일:"):
             line = line.replace("상영일:", "Show date:", 1)
             for ko,en in zip("월화수목금토일", ("Mon","Tue","Wed","Thu","Fri","Sat","Sun")):

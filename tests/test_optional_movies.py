@@ -100,3 +100,70 @@ class OptionalMoviesTests(unittest.TestCase):
             self.assertTrue(self.s.wants_movie(chat, self.other))
             self.assertIn(all_label, self.w._status_reply(chat))
         self.w.cgv.fetch_date.assert_not_called()
+
+    def test_scope_buttons_are_explicit_localized_persistent_and_revision_checked(self):
+        chat = self.cfg.telegram_chat_id
+        self.s.data["movie_catalog"][self.film] = {"title": "Film"}
+        def tap(data, sender=chat):
+            self.w._handle_movie_callback({"id":"c","data":data,"from":{"id":sender,"is_bot":False},
+                "message":{"chat":{"id":chat,"type":"private"}}})
+        for lang, labels in (("ko", ["전체 영화","수신 안 함"]), ("en", ["All films","No movie alerts"])):
+            self.s.set_language(chat, lang)
+            body, markup = self.w._movie_start_reply(chat,"private")
+            buttons = markup["inline_keyboard"][0]
+            self.assertEqual([b["text"] for b in buttons], labels)
+            self.assertIn(labels[1], body)
+        all_data, off_data = [b["callback_data"] for b in buttons]
+        tap(off_data, sender="999999")
+        self.assertEqual(self.s.movie_scope(chat), "default")
+        tap(off_data)
+        tap(all_data)          # same old menu must not undo mute
+        tap("ms:all:invalid")
+        tap("mv:" + self.film + ":1")  # old unversioned selection cannot undo mute
+        self.boot()
+        self.assertTrue(self.s.is_subscribed(chat))
+        self.assertEqual(self.s.movie_scope(chat), "none")
+        self.assertIn("Opening alerts: Off", self.w._status_reply(chat))
+        self.assertEqual(self.w._movie_menu(chat)[1]["inline_keyboard"][0][1]["text"], "✅ No movie alerts")
+        tap("ms:all:1")
+        self.assertEqual(self.s.movie_scope(chat), "all")
+        self.assertTrue(self.s.wants_movie(chat, "999999"))
+        self.assertIn("Opening alerts: On", self.w._status_reply(chat))
+        tap("mv:" + self.film + ":1:2")
+        self.assertEqual(self.s.movie_scope(chat), "selected")
+        self.assertTrue(self.s.wants_movie(chat, self.film))
+        self.assertFalse(self.s.wants_movie(chat, "999999"))
+        tap("ms:none:3")
+        tap("mv:" + self.film + ":1:4")
+        self.assertEqual(self.s.selected_movies(chat), (self.film,))
+        tap("mv:" + self.film + ":0:5")
+        self.assertEqual(self.s.movie_scope(chat), "default")
+        self.assertTrue(self.s.wants_movie(chat, "999999"))
+        self.w.cgv.fetch_date.assert_not_called()
+
+    def test_channel_link_on_start_picker_and_guides_is_localized_and_does_not_subscribe(self):
+        url = "https://t.me/cgvimax"
+        chat = self.cfg.telegram_chat_id
+        self.assertNotIn(url, public_guide("ko", self.cfg))
+        self.assertNotIn("url", str(self.w._movie_menu(chat)[1]))
+        self.cfg = dataclasses.replace(self.cfg, opening_channel_id="-1001234567890")
+        self.boot()
+        for lang, no_filter, speed, button in (
+            ("ko", "영화를 따로 고를 수 없고", "먼저 받아볼 수 있어요", "용아맥 채널 열기"),
+            ("en", "can’t filter by film", "may reach you before", "Open Yongsan IMAX channel"),
+        ):
+            self.s.set_language(chat, lang)
+            for text, keys in (self.w._movie_start_reply(chat, "private"), self.w._movie_menu(chat)):
+                self.assertEqual(text.count(url), 1)
+                self.assertIn(no_filter, text)
+                self.assertIn(speed, text)
+                links = [k for r in keys["inline_keyboard"] for k in r if "url" in k]
+                self.assertEqual(links, [{"text": "📢 " + button, "url": url}])
+                self.assertTrue(any("callback_data" in k for r in keys["inline_keyboard"] for k in r))
+            for text in (public_guide(lang, self.cfg), public_help(lang, self.cfg), self.w._status_reply(chat)):
+                self.assertEqual(text.count(url), 1)
+                self.assertIn(no_filter, text)
+                self.assertIn(speed, text)
+                self.assertLessEqual(len(text.encode("utf-16-le"))//2, 4096)
+        self.assertEqual(self.s.selected_movies(chat), ())
+        self.assertFalse(self.s.pending_deliveries())

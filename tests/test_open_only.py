@@ -82,8 +82,8 @@ class OpenOnlyTests(unittest.TestCase):
         self.rows = [self.row(remaining=0), self.row("1800", None)]
         self.assertEqual(self.watcher.run_cycle().new_sessions, 2)
         reply = self.watcher.telegram.send_message.call_args.args[0]
-        self.assertIn("0/624석 (매진)", reply)
-        self.assertIn("?/624석", reply)
+        self.assertEqual([line for line in reply.splitlines() if line.startswith("• ")],
+                         ["• 14:30 - 0/624석", "• 18:00 - ?/624석"])
         self.assertNotIn("취소표 나오면 알림", reply)
         self.assertNotIn("A열 제외 잔여 좌석:", reply)
         self.watcher.cgv.fetch_seat_snapshot.assert_not_called()
