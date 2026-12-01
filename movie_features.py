@@ -812,6 +812,8 @@ def localize_alert(text, language):
         if line in ("🎟️ CGV 예매 오픈 감지", "🎟️ CGV 예매 오픈 감지 [IMAX]", "🎟️ CGV 예매 오픈 감지 [일반관]"):
             line = line.replace("CGV 예매 오픈 감지", "CGV booking opened").replace("[일반관]", "[Standard]")
         elif line == "💺 CGV 예매 가능 좌석": line = "💺 CGV available seats"
+        elif re.fullmatch(r"• \d{1,2}:\d{2} - (?:\d+|\?)/(?:\d+|\?)석", line):
+            line = line[:-1] + " seats"
         elif line.startswith("📅 상영일:"):
             line = line.replace("상영일:", "Show date:", 1)
             for ko,en in zip("월화수목금토일", ("Mon","Tue","Wed","Thu","Fri","Sat","Sun")):

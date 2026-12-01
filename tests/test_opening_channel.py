@@ -231,6 +231,20 @@ class OpeningChannelTests(unittest.TestCase):
         with self.assertRaises(TelegramError):
             self.w._send_or_queue_reply("direct", chat_id=self.channel)
 
+    def test_compact_time_rows_in_channel_and_localized_dms(self):
+        self.s.set_language(self.cfg.telegram_chat_id, "en")
+        pairs = [("08:30",477), ("12:00",471), ("15:30",449), ("19:00",359), ("25:00",None)]
+        self.alert(*(dataclasses.replace(self.show, date="2026-12-03", start_time=clock,
+                     remaining_seats=count, total_seats=624) for clock,count in pairs))
+        self.step()
+        self.step()
+        self.assertEqual(self.targets(), [self.channel, self.cfg.telegram_chat_id])
+        for call, suffix in zip(self.w.telegram.send_message.call_args_list, ("석", " seats")):
+            text = call.args[0]
+            self.assertEqual([line for line in text.splitlines() if line.startswith("• ")],
+                             [f"• {clock} - {count if count is not None else '?'}/624{suffix}" for clock,count in pairs])
+            self.assertIn("scnYmd=20261203", text)
+
     def test_channel_permission_loss_keeps_dms_and_preferences(self):
         self.alert()
         self.w.telegram.send_message.side_effect = TelegramError("forbidden", status_code=403)

@@ -3243,18 +3243,8 @@ def _seat_ratio(session: BookingSession, *, remaining: int | None = None) -> str
     return f"{remaining_text}/{total_text}석"
 
 
-def _alert_session_line(
-    session: BookingSession, *, seat_detail_unclassified: bool = False,
-    open_only_mode: bool = False,
-) -> str:
-    line = f"• 상영 시작시간 {session.start_time} — {_seat_ratio(session)}"
-    if session.remaining_seats == 0:
-        # Announced anyway, but say so plainly rather than sending someone to
-        # a booking page with nothing on it.
-        line += " (매진)" if open_only_mode else " (매진 · 취소표 나오면 알림)"
-    if seat_detail_unclassified:
-        line += " ⚠️ A열 여부 미확인 · 전체 잔여 수 기준"
-    return line
+def _alert_session_line(session: BookingSession) -> str:
+    return f"• {session.start_time} - {_seat_ratio(session)}"
 
 
 def _alert_date_banner(date_text: str) -> str:
@@ -3499,13 +3489,9 @@ def message_chunks(
     sessions: Sequence[BookingSession],
     config: Config,
     *,
-    unclassified_keys: set[str] | None = None,
-    seat_snapshots: Mapping[str, SeatSnapshot] | None = None,
     max_chars: int = 3500,
 ) -> list[tuple[str, list[BookingSession]]]:
     chunks: list[tuple[str, list[BookingSession]]] = []
-    unclassified_keys = unclassified_keys or set()
-    seat_snapshots = seat_snapshots or {}
     sessions_by_date: dict[tuple[str, str, bool], list[BookingSession]] = {}
     for session in sessions:
         sessions_by_date.setdefault((session.date, session.movie_no, bool(session.regular_room)), []).append(session)
@@ -3513,22 +3499,12 @@ def message_chunks(
     def render(date_sessions: Sequence[BookingSession]) -> str:
         show_date = date_sessions[0].date
         lines = []
+        previous_room = None
         for session in date_sessions:
-            key = session.notification_key(
-                site_no=config.site_no, movie_no=config.movie_no
-            )
-            session_lines = [
-                _alert_session_line(
-                    session,
-                    seat_detail_unclassified=(key in unclassified_keys),
-                    open_only_mode=config.open_only_mode,
-                )
-            ]
-            if session.regular_room:
-                session_lines[0] += f" · {session.room_label}"
-            if seat_line := _available_seat_line(seat_snapshots.get(key)):
-                session_lines.append(f"  {seat_line}")
-            lines.append("\n".join(session_lines))
+            if session.regular_room and session.regular_room != previous_room:
+                lines.append(session.room_label)
+            previous_room = session.regular_room
+            lines.append(_alert_session_line(session))
         first = date_sessions[0]
         badge = (" [일반관]" if first.regular_room else " [IMAX]") if (
             config.doomsday_regular and first.movie_no == DOOMSDAY_MOVIE_NO) else ""
@@ -6747,11 +6723,7 @@ class Watcher(MovieWatcherMixin):
                     self.logger.info("드라이런 회차: %s", _session_line(session, self.config))
                 tally.new_sessions += len(new_sessions)
             else:
-                for text, chunk_sessions in message_chunks(
-                    new_sessions,
-                    self.config,
-                    seat_snapshots=snapshots,
-                ):
+                for text, chunk_sessions in message_chunks(new_sessions, self.config):
                     delivered, failed, total = self._publish_openings(text, chunk_sessions)
                     for session in chunk_sessions:
                         verdicts[session_keys[session]] = (

@@ -56,7 +56,7 @@ class MovieLoggingTests(unittest.TestCase):
         session = dataclasses.replace(self.session, movie_label="첫\r\n번째\t영화\x00\x1b")
         self.assertEqual(_session_movie_log_label(session), f"[첫 번째 영화 ({self.config.movie_no})]")
         self.assertEqual(session.movie_label, "첫\r\n번째\t영화\x00\x1b")
-        self.assertEqual(_alert_session_line(self.session), "• 상영 시작시간 14:30 — 1/624석")
+        self.assertEqual(_alert_session_line(self.session), "• 14:30 - 1/624석")
 
     def test_debug_verdicts_distinguish_movies_with_identical_showtime(self):
         other = dataclasses.replace(self.session, movie_no="30009999", movie_label="두 번째 영화")
