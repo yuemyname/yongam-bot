@@ -11,24 +11,31 @@ import datetime as dt
 import re
 
 DOOMSDAY_MOVIE_NO = "30001943"
-YONGSAN_CHANNEL_URL = "https://t.me/cgvimax"
+# Public links used by guides and keyboards, not alert delivery destinations.
+YONGSAN_CHANNELS = (
+    ("용아맥", "Yongsan IMAX", "https://t.me/cgvimax"),
+    ("용포디", "Yongsan 4DX", "https://t.me/cgv4dx"),
+    ("용스엑", "Yongsan SCREENX", "https://t.me/cgvscreenx"),
+)
 
 
 def channel_guide(lang, config):
     if config.site_no != "0013" or not config.opening_channel_id:
         return ""
-    return choose(lang,
-        "📢 용아맥 채널\n채널에서는 영화를 따로 고를 수 없고, 용산 IMAX에서 예매가 열리는 모든 영화의 알림을 받아요. "
-        "채널에 먼저 게시하므로 개인 봇 알림보다 먼저 받아볼 수 있어요.",
-        "📢 Yongsan IMAX channel\nThe channel covers booking openings for every film at Yongsan IMAX. "
-        "You can’t filter by film there. We post to the channel first, so its alerts may reach you before the bot’s personal alerts."
-    ) + "\n" + YONGSAN_CHANNEL_URL
+    title = choose(lang, "📢 용산 특별관 채널", "📢 Yongsan cinema channels")
+    links = [f"{choose(lang, ko, en)} · {url}" for ko, en, url in YONGSAN_CHANNELS]
+    imax_note = choose(lang,
+        "용아맥 채널에서는 영화를 따로 고를 수 없고, 용산 IMAX에서 예매가 열리는 모든 영화의 알림을 받아요. "
+        "용아맥 채널에 먼저 게시하므로 개인 봇 알림보다 먼저 받아볼 수 있어요.",
+        "The IMAX channel covers booking openings for every film at Yongsan IMAX. "
+        "You can’t filter by film there. We post to the IMAX channel first, so its alerts may reach you before the bot’s personal alerts.")
+    return "\n".join((title, *links, "", imax_note))
 
 
 def regular_opening_note(lang):
     return choose(lang,
-        "둠스데이 첫 오픈은 다른 영화만 골라도 한 번 알려드려요. ‘수신 안 함’이거나 신규 오픈·상영 요일 설정과 맞지 않으면 보내지 않아요. 이후 일반관도 받으려면 /movies 에서 ‘전체 영화’ 또는 둠스데이를 선택하세요. 채널에도 일반관 오픈을 게시해요.",
-        "Doomsday’s first opening is included even if you chose other films, unless movie alerts are off. Opening-alert and show-day settings still apply. For later standard-screen openings, choose All films or Doomsday in /movies, or follow the channel.")
+        "둠스데이 첫 오픈은 다른 영화만 골라도 한 번 알려드려요. ‘수신 안 함’이거나 신규 오픈·상영 요일 설정과 맞지 않으면 보내지 않아요. 이후 일반관도 받으려면 /movies 에서 ‘전체 영화’ 또는 둠스데이를 선택하세요. 용아맥 채널에도 일반관 오픈을 게시해요.",
+        "Doomsday’s first opening is included even if you chose other films, unless movie alerts are off. Opening-alert and show-day settings still apply. For later standard-screen openings, choose All films or Doomsday in /movies, or follow the IMAX channel.")
 
 
 def choose(lang, ko, en):
@@ -369,8 +376,8 @@ class MovieWatcherMixin:
             text += choose(lang, "\n⏳ 최초 영화 목록 수집 중입니다.", "\n⏳ Building the initial catalog.")
         guide = channel_guide(lang, self.config)
         if guide:
-            keyboard.append([{"text": choose(lang, "📢 용아맥 채널 열기", "📢 Open Yongsan IMAX channel"),
-                              "url": YONGSAN_CHANNEL_URL}])
+            for ko, en, url in YONGSAN_CHANNELS:
+                keyboard.append([{"text": choose(lang, f"📢 {ko} 채널 열기", f"📢 Open {en} channel"), "url": url}])
         notes = ([guide, regular_opening_note(lang) if self.config.doomsday_regular else ""]
                  if include_notes else [])
         suffix = "".join("\n\n" + note for note in notes if note)

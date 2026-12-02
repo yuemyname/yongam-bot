@@ -142,26 +142,30 @@ class OptionalMoviesTests(unittest.TestCase):
         self.w.cgv.fetch_date.assert_not_called()
 
     def test_channel_link_on_start_picker_and_guides_is_localized_and_does_not_subscribe(self):
-        url = "https://t.me/cgvimax"
+        urls = ["https://t.me/cgvimax", "https://t.me/cgv4dx", "https://t.me/cgvscreenx"]
         chat = self.cfg.telegram_chat_id
-        self.assertNotIn(url, public_guide("ko", self.cfg))
+        for url in urls:
+            self.assertNotIn(url, public_guide("ko", self.cfg))
+            self.assertNotIn(url, public_help("en", dataclasses.replace(self.cfg, site_no="0001", opening_channel_id="-1001234567890")))
         self.assertNotIn("url", str(self.w._movie_menu(chat)[1]))
         self.cfg = dataclasses.replace(self.cfg, opening_channel_id="-1001234567890")
         self.boot()
-        for lang, no_filter, speed, button in (
-            ("ko", "영화를 따로 고를 수 없고", "먼저 받아볼 수 있어요", "용아맥 채널 열기"),
-            ("en", "can’t filter by film", "may reach you before", "Open Yongsan IMAX channel"),
+        for lang, no_filter, speed, buttons in (
+            ("ko", "영화를 따로 고를 수 없고", "먼저 받아볼 수 있어요", ["용아맥 채널 열기", "용포디 채널 열기", "용스엑 채널 열기"]),
+            ("en", "can’t filter by film", "may reach you before", ["Open Yongsan IMAX channel", "Open Yongsan 4DX channel", "Open Yongsan SCREENX channel"]),
         ):
             self.s.set_language(chat, lang)
             for text, keys in (self.w._movie_start_reply(chat, "private"), self.w._movie_menu(chat)):
-                self.assertEqual(text.count(url), 1)
+                for url in urls:
+                    self.assertEqual(text.count(url), 1)
                 self.assertIn(no_filter, text)
                 self.assertIn(speed, text)
                 links = [k for r in keys["inline_keyboard"] for k in r if "url" in k]
-                self.assertEqual(links, [{"text": "📢 " + button, "url": url}])
+                self.assertEqual(links, [{"text": "📢 " + button, "url": url} for button, url in zip(buttons, urls)])
                 self.assertTrue(any("callback_data" in k for r in keys["inline_keyboard"] for k in r))
-            for text in (public_guide(lang, self.cfg), public_help(lang, self.cfg), self.w._status_reply(chat)):
-                self.assertEqual(text.count(url), 1)
+            for text in (public_guide(lang, self.cfg), public_help(lang, self.cfg), public_welcome(lang, self.cfg), self.w._status_reply(chat)):
+                for url in urls:
+                    self.assertEqual(text.count(url), 1)
                 self.assertIn(no_filter, text)
                 self.assertIn(speed, text)
                 self.assertLessEqual(len(text.encode("utf-16-le"))//2, 4096)
