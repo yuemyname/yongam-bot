@@ -365,6 +365,7 @@ Mac이 잠자기 상태이거나 덮개가 닫혀 있으면 감시가 중단될 
 | `SUBSCRIPTIONS_ENABLED` | `true` | Telegram 명령 처리 전체 활성화 (`/stop` 포함) |
 | `NEW_SUBSCRIPTIONS_ENABLED` | `true` | 신규 구독 허용. false여도 기존 구독자 명령은 유지 |
 | `OPEN_ONLY_MODE` | `false` | 일정 API만 조회해 신규 오픈만 알림. 좌석 API·좌석 알림 대기열 발송 금지 |
+| `OPERATOR_DUNE_SWEET` | `false` | 신규 오픈 전용 모드를 유지하며, 운영자 개인에게만 2026-12-16~22 듄 3 용산 IMAX 19:00 이후(25:30 포함) 명당 변화를 알림. 같은 회차 시간표에 판매 가능한 좌석번호가 함께 제공될 때만 비교합니다. 현재처럼 잔여석 총수만 제공되면 발송할 수 없습니다. 좌석 API 추가 호출 없음. |
 | `SEAT_ALERT_SWEET_ONLY` | `false` (예시·현재 운영 `true`) | 모든 구독자의 잔여좌석을 명당으로 제한. 개인 설정 보존, 신규 오픈은 기존대로 |
 | `POLL_INTERVAL_SECONDS` | 코드 기본 `120`, 운영 `60` | 신규 일정 조회 시작 간격 |
 | `SEAT_POLL_INTERVAL_SECONDS` | 코드 기본 `0`, 운영 `120` | 회차별 좌석 확인 최소 간격. 양수이면 일정 우선·좌석 이월, 0이면 기존 통합 조회 |
