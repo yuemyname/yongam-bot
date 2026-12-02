@@ -171,6 +171,35 @@ class FillIdleTests(unittest.TestCase):
         self.assertEqual(self.cycle_days()[0], self.dec(21))
         self.assertEqual(self.cycle_days()[:2], [self.dec(21), self.dec(22)])
 
+    def test_extra_date_stays_third_through_trigger_and_subsequent_dune2_openings(self):
+        self.enable_movies()
+        fixed = self.dec(4)
+        self.cfg = dataclasses.replace(self.cfg, monthly_extra_priority_date=fixed)
+        self.boot()
+        self.show(4, "30001992", scnsNm="1관", movkndDsplNm="2D", scnsNo="001")
+        self.assertEqual(self.cycle_days()[:3], [*self.pins, fixed])
+        prefix = "0013:30001992:2026-12-04:"
+        self.assertFalse(any(k.startswith(prefix) for k in self.w.state.data["notified"]))
+        self.show(4, "30001992", scnsrtTm="1930")
+        self.show(16, self.avengers)
+        self.assertEqual(self.cycle_days()[:5], [self.dec(d) for d in (16, 21, 4, 17, 22)])
+        self.assertTrue(self.w.state.was_notified(prefix+"19:30"))
+        self.boot()
+        self.show(4, "30001992", scnsrtTm="2130")
+        self.assertEqual(self.cycle_days()[:3], [self.dec(17), self.dec(21), fixed])
+        self.assertTrue(self.w.state.was_notified(prefix+"21:30"))
+        self.assertIn(fixed, self.w._plan_scan(fixed).priority_dates)
+        self.assertNotIn(fixed, self.w._plan_scan(self.dec(5)).dates)
+
+    def test_extra_date_coinciding_with_core_is_only_fetched_once(self):
+        self.enable_movies()
+        self.cfg = dataclasses.replace(self.cfg, monthly_extra_priority_date=self.pins[1])
+        self.boot()
+        days = self.cycle_days()
+        self.assertEqual(days[:2], list(self.pins))
+        self.assertEqual(days.count(self.pins[1]), 1)
+        self.assertEqual(self.w._plan_scan(self.today).priority_dates, self.pins)
+
     def test_standard_doomsday_opening_advances_its_frontier_not_dunes(self):
         self.enable_movies()
         self.show(16, self.avengers, scnsNm="1관", movkndDsplNm="2D", scnsNo="001")

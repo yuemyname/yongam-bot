@@ -654,6 +654,7 @@ class Config:
     monthly_priority_from: dt.date | None = None
     monthly_pin_movie_no: str = ""
     monthly_follow_movies: tuple[str, ...] = ()
+    monthly_extra_priority_date: dt.date | None = None
 
     @property
     def sitewide_rotation(self) -> bool:
@@ -945,6 +946,8 @@ class Config:
                                    if (pin := value("MONTHLY_PRIORITY_DATE")) else None),
             monthly_priority_from=(_parse_date(first, name="MONTHLY_PRIORITY_FROM")
                                    if (first := value("MONTHLY_PRIORITY_FROM")) else None),
+            monthly_extra_priority_date=(_parse_date(fixed, name="MONTHLY_EXTRA_PRIORITY_DATE")
+                                         if (fixed := value("MONTHLY_EXTRA_PRIORITY_DATE")) else None),
             booking_close_margin_minutes=_parse_int(
                 value("BOOKING_CLOSE_MARGIN_MINUTES", "0"),
                 name="BOOKING_CLOSE_MARGIN_MINUTES",
@@ -4277,7 +4280,10 @@ class Watcher(MovieWatcherMixin):
     def _plan_continuous_openings(self, window, *, cycle_core=None) -> ScanPlan:
         targets = self.config.opening_targets()
         def plan(phase, core, extra=(), *, neighbors=(), gaps=()):
-            priority = tuple(dict.fromkeys(day for day in (*core, *extra) if day in window))
+            # One fixed screening date, after both movie frontiers. It still uses the
+            # ordinary per-minute time budget and expires when it leaves the window.
+            order = (*core, self.config.monthly_extra_priority_date, *extra)
+            priority = tuple(dict.fromkeys(day for day in order if day in window))
             page = self.state.least_recent_schedule_dates([day for day in window if day not in priority])
             return ScanPlan(priority + page, full_scan=False, window_end=window[-1],
                             priority_dates=priority, monthly_rotation=page, opening_phase=phase,
@@ -7076,6 +7082,8 @@ class Watcher(MovieWatcherMixin):
             if plan.opening_phase:
                 self.logger.info("영화별 다음 상영일 먼저 조회: %s",
                                  " → ".join(map(str, plan.core_dates)) or "감시 범위 내 대상 없음")
+            if self.config.monthly_extra_priority_date in plan.priority_dates:
+                self.logger.info("고정 상영일 포함 우선 조회 순서: %s", " → ".join(map(str, plan.priority_dates)))
             dates, plan = self._scan_until_next_pin(plan, errors, tally, cycle_started + self.config.poll_interval_seconds)
             if plan.opening_phase:
                 phase = {"independent": "영화별 독립 감시", "neighbors": "첫 오픈 주변 날짜", "next": "영화별 다음 날·빈 날짜"}
