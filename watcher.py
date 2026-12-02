@@ -38,6 +38,7 @@ from cgv_header_probe import run_header_probe_once
 from cgv_wire_trace import WireHeaderTrace
 from cgv_public_matrix import run_matrix_once
 from movie_features import DOOMSDAY_MOVIE_NO, MovieStateMixin, MovieWatcherMixin, localize_alert, public_welcome
+from format_channels import FormatWorker, DedicatedSenders, formats as special_formats
 
 
 APP_NAME = "CGV Telegram Watcher"
@@ -660,6 +661,9 @@ class Config:
     monthly_follow_movies: tuple[str, ...] = ()
     monthly_extra_priority_date: dt.date | None = None
     private_dune_sweet: bool = False
+    format_channel_mode: str = "off"
+    channel_4dx: str = ""
+    channel_screenx: str = ""
 
     @property
     def sitewide_rotation(self) -> bool:
@@ -705,6 +709,13 @@ class Config:
         token = value("TELEGRAM_BOT_TOKEN")
         chat_id = value("TELEGRAM_CHAT_ID")
         opening_channel_id = value("TELEGRAM_OPENING_CHANNEL_ID")
+        format_mode = value("FORMAT_CHANNEL_MODE", "off")
+        fx, sx = value("TELEGRAM_4DX_CHANNEL_ID"), value("TELEGRAM_SCREENX_CHANNEL_ID")
+        if format_mode not in {"off", "dedicated"}:
+            raise ConfigurationError("FORMAT_CHANNEL_MODE: off / dedicated")
+        if format_mode == "dedicated" and (not all(re.fullmatch(r"-100[0-9]+", n) for n in (fx, sx))
+                or len({opening_channel_id, fx, sx}) != 3 or chat_id in {fx, sx}):
+            raise ConfigurationError("특별관 채널 ID는 IMAX 및 운영자 채팅과 달라야 합니다.")
         if opening_channel_id and not re.fullmatch(r"-100[0-9]+", opening_channel_id):
             raise ConfigurationError("TELEGRAM_OPENING_CHANNEL_ID에는 확인한 채널의 숫자 ID(-100…)를 입력하세요.")
         if opening_channel_id and opening_channel_id == chat_id:
@@ -832,6 +843,7 @@ class Config:
             cgv_public_matrix_compare_date=matrix_compare_date,
             open_only_mode=open_only_mode,
             private_dune_sweet=private_dune,
+            format_channel_mode=format_mode, channel_4dx=fx, channel_screenx=sx,
             telegram_bot_token=token,
             telegram_chat_id=chat_id,
             opening_channel_id=opening_channel_id,
@@ -3700,6 +3712,8 @@ class Watcher(MovieWatcherMixin):
         self._delivery_stop_event = threading.Event()
         self._delivery_wake_event = threading.Event()
         self._delivery_thread: threading.Thread | None = None
+        self._format_worker: FormatWorker | None = None
+        self._format_senders = None
         # Cycle 0 always sweeps the full window; a cursor scan runs in between.
         self._cycle_index = 0
         # Only the CGV polling thread owns these. Pending jobs keep their FIFO
@@ -4075,6 +4089,49 @@ class Watcher(MovieWatcherMixin):
         worker = self._delivery_thread
         return worker is not None and worker.is_alive()
 
+    def _format_shows(self, day, rows):
+        cutoff = self.config.local_now() + dt.timedelta(minutes=self.config.booking_close_margin_minutes)
+        for row in rows:
+            if str(row.get("siteNo")) != "0013" or str(row.get("scnYmd")) != day.strftime("%Y%m%d"):
+                continue
+            kinds = special_formats(row)
+            if not kinds:
+                continue
+            s = BookingSession(day.isoformat(), _normalize_time(row.get("scnsrtTm")),
+                screen_name=str(row.get("scnsNm") or row.get("expoScnsNm") or ""),
+                screen_no=str(row.get("scnsNo") or ""), movie_no=str(row.get("movNo") or ""),
+                movie_label=str(row.get("movNm") or ""), format_name="/".join(kinds),
+                remaining_seats=_nonnegative_int(row.get("frSeatCnt")), total_seats=_nonnegative_int(row.get("stcnt")))
+            starts = s.start_datetime(self.config.timezone_name)
+            if not s.movie_no.isdigit() or not s.movie_label or starts is None or starts <= cutoff:
+                continue
+            for kind in kinds:
+                yield kind, s
+
+    def _format_messages(self, kind, sessions):
+        for text, chunk in message_chunks(sorted(sessions), self.config):
+            # Replace only the title; do not inherit IMAX/Doomsday-specific badges.
+            yield (f"🎟️ 용산 {kind} 예매 오픈\n" + text.partition("\n")[2],
+                   min(s.start_datetime(self.config.timezone_name).timestamp() for s in chunk))
+
+    def _send_format_post(self, kind, body, attempts):
+        target = {"4DX": self.config.channel_4dx, "SCREENX": self.config.channel_screenx}[kind]
+        client = self._format_senders.clients.get(kind)
+        if client is None:
+            return False, 3, False
+        try:
+            client.send_message(body, chat_id=target)
+        except TelegramDeferred as exc:
+            return False, max(1, (exc.retry_at - dt.datetime.now(dt.timezone.utc)).total_seconds()), False
+        except TelegramError as exc:
+            if exc.rate_limited:
+                delay = (exc.retry_after_seconds or TELEGRAM_FLOOD_WAIT_FALLBACK_SECONDS) + TELEGRAM_FLOOD_WAIT_MARGIN_SECONDS
+            else:
+                delay = min(300, 5 * 2**min(attempts, 6))
+            self.logger.warning("특별관 게시 실패: %s HTTP %s, %d초 대기", kind, exc.status_code or "-", delay)
+            return False, delay, exc.rate_limited
+        return True, 3.2, False  # one channel post, never fan out to subscribers
+
     def start_delivery_worker(self) -> None:
         """Start the persistent outbox sender used by the long-running bot."""
 
@@ -4088,6 +4145,17 @@ class Watcher(MovieWatcherMixin):
             daemon=True,
         )
         self._delivery_thread.start()
+        if self.config.format_channel_mode != "off" and self.config.site_no == "0013" and self.config.multi_movie_enabled:
+            mode = self.config.format_channel_mode
+            self._format_senders = DedicatedSenders(self.config.project_dir / "format-channel-bots.json",
+                self.config.telegram_bot_token.split(":")[0],
+                {"4DX": self.config.channel_4dx, "SCREENX": self.config.channel_screenx},
+                lambda token: TelegramClient(token, "", timeout=8), self.logger)
+            self._format_worker = FormatWorker(self.config.state_file.parent / "format-openings.sqlite3",
+                self.config.target_range()[1].isoformat(), self._format_shows, self._format_messages,
+                self._send_format_post, self.logger, active=self._format_senders.refresh)
+            self._format_worker.thread.start()
+            self.logger.info("용산 4DX·SCREENX 특별관 감시 시작: %s, CGV 추가 요청 없음", mode)
         self.logger.info(
             "Telegram 영속 발송 대기열 시작: 신규 오픈 최우선, "
             "최대 초당 %d건, 운영자 우선 전송 후 나머지 수신자 시작 순번 순환",
@@ -4095,7 +4163,10 @@ class Watcher(MovieWatcherMixin):
         )
 
     def stop_delivery_worker(self, *, timeout: float | None = None) -> None:
-        """Stop sending; unsent records stay on disk for the next process."""
+        """Drain the auxiliary schedule observations, then stop the primary sender."""
+        if self._format_worker:
+            self._format_worker.close()
+            self._format_worker = None
 
         worker = self._delivery_thread
         if worker is None:
@@ -6486,6 +6557,8 @@ class Watcher(MovieWatcherMixin):
             self._flush_state(tally)
             if self.config.private_dune_sweet:
                 self._observe_private_dune(payload, sessions)
+            if self._format_worker and isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                self._format_worker.submit(show_date, payload["data"])
 
     def _skip_seat_audience(self, key: str, tally: "_CycleTally") -> None:
         tally.no_seat_audience.add(key)
