@@ -106,6 +106,7 @@ PRIVATE_DUNE_START, PRIVATE_DUNE_END = "2026-12-16", "2026-12-22"
 # A seat-change alert CGV's detail response could not classify.  It reaches the
 # seat-alert subscribers who did not ask for verified seat information only.
 ALERT_SEATS_UNCLASSIFIED = "seats_unclassified"
+SEAT_ALERT_CATEGORIES = frozenset({ALERT_SEATS, ALERT_SEATS_SWEET, ALERT_SEATS_UNCLASSIFIED})
 # A CGV fetch failure.  Operator-only: a subscriber can do nothing about it,
 # and the watcher retries the failed dates on its own within a cycle or two.
 ALERT_SYSTEM = "system"
@@ -660,6 +661,19 @@ class Config:
     monthly_follow_movies: tuple[str, ...] = ()
     monthly_extra_priority_date: dt.date | None = None
     private_dune_sweet: bool = False
+    operator_seat_alerts: bool = False
+
+    def openings_only_for(self, chat_id: str) -> bool:
+        return self.open_only_mode or (self.operator_seat_alerts and chat_id != self.telegram_chat_id)
+
+    def display_config(self, chat_id: str) -> Config:
+        if not self.open_only_mode and self.openings_only_for(chat_id):
+            return dataclasses.replace(self, open_only_mode=True)
+        return self
+
+    @property
+    def split_seat_checks(self) -> bool:
+        return bool(self.seat_poll_interval_seconds or self.operator_seat_alerts)
 
     @property
     def sitewide_rotation(self) -> bool:
@@ -667,7 +681,7 @@ class Config:
 
     @property
     def continuous_opening_scan(self) -> bool:
-        return (self.monthly_fill_idle and self.sitewide_rotation and self.open_only_mode
+        return (self.monthly_fill_idle and self.sitewide_rotation and (self.open_only_mode or self.operator_seat_alerts)
                 and self.scan_mode == SCAN_MODE_MONTHLY)
 
     @property
@@ -676,7 +690,7 @@ class Config:
 
     @property
     def doomsday_regular(self) -> bool:
-        return self.site_no == "0013" and self.optional_movie_picker and self.open_only_mode
+        return self.site_no == "0013" and self.optional_movie_picker and (self.open_only_mode or self.operator_seat_alerts)
 
     @property
     def all_imax_movies(self) -> bool:
@@ -787,6 +801,9 @@ class Config:
         open_only_mode = _parse_bool(
             value("OPEN_ONLY_MODE", "false"), name="OPEN_ONLY_MODE"
         )
+        operator_seats = _parse_bool(value("OPERATOR_SEAT_ALERTS", "false"), name="OPERATOR_SEAT_ALERTS")
+        if operator_seats and (open_only_mode or not re.fullmatch(r"[1-9][0-9]*", chat_id)):
+            raise ConfigurationError("운영자 취소표 알림에는 OPEN_ONLY_MODE=false 및 운영자 개인 채팅 ID가 필요합니다.")
         private_dune = _parse_bool(value("OPERATOR_DUNE_SWEET", "false"), name="OPERATOR_DUNE_SWEET")
         if private_dune and (not open_only_mode or not re.fullmatch(r"[1-9][0-9]*", chat_id)):
             raise ConfigurationError("운영자 명당 알림은 신규 오픈 전용 운영과 개인 채팅 ID가 필요합니다.")
@@ -832,6 +849,7 @@ class Config:
             cgv_public_matrix_compare_date=matrix_compare_date,
             open_only_mode=open_only_mode,
             private_dune_sweet=private_dune,
+            operator_seat_alerts=operator_seats,
             telegram_bot_token=token,
             telegram_chat_id=chat_id,
             opening_channel_id=opening_channel_id,
@@ -1710,16 +1728,18 @@ class CgvClient:
         raise last_error
 
     def _get_json(
-        self, url: str, *, referer: str, single_attempt: bool = False, deadline: float | None = None
+        self, url: str, *, referer: str | None, single_attempt: bool = False, deadline: float | None = None
     ) -> Any:
         headers = {
             "Accept": "application/json",
             "Accept-Language": "ko-KR",
             "Cache-Control": "no-cache",
             "Pragma": "no-cache",
-            "Referer": referer,
-            "User-Agent": USER_AGENT,
+            "User-Agent": USER_AGENT if referer is not None else "YongamBot/1.0",
         }
+
+        if referer is not None:
+            headers["Referer"] = referer
 
         current_url = url
         try:
@@ -1844,10 +1864,11 @@ class CgvClient:
             }
         )
         payload = self._get_json(
-            f"{self.config.seat_api_url}?{query}", referer=DEFAULT_SEAT_PAGE_URL,
+            f"{self.config.seat_api_url}?{query}",
+            referer=None if self.config.operator_seat_alerts else DEFAULT_SEAT_PAGE_URL,
             # Split polling budgets one request before the next schedule scan;
             # transport retries/redirects must not silently double that budget.
-            single_attempt=bool(self.config.seat_poll_interval_seconds),
+            single_attempt=self.config.split_seat_checks,
         )
         return extract_seat_snapshot(
             payload, scheduled_remaining=session.remaining_seats
@@ -2037,6 +2058,7 @@ class StateStore(MovieStateMixin):
         self.path = path
         # An operational restriction, not a destructive subscriber migration.
         self.sweet_only = sweet_only
+        self.operator_seat_chat_id = ""
         self._lock = threading.RLock()
         self.data: dict[str, Any] = {
             "version": STATE_VERSION,
@@ -2284,6 +2306,8 @@ class StateStore(MovieStateMixin):
             if not isinstance(record, Mapping):
                 return DEFAULT_ALERT_MODE
             mode = record.get("alert_mode")
+            if chat_id == self.operator_seat_chat_id and mode == ALERT_MODE_OPEN_ONLY:
+                return DEFAULT_ALERT_MODE  # The private operator configuration also enables seats.
             if isinstance(mode, str) and mode in ALERT_MODES:
                 return mode
             return DEFAULT_ALERT_MODE
@@ -3007,7 +3031,7 @@ class StateStore(MovieStateMixin):
             with self._lock:
                 return tuple(
                     str(chat_id)
-                    for chat_id in self.data["subscribers"]
+                    for chat_id in self._seat_chat_ids()
                     if self._wants_seat_show(chat_id, movie_no, show_date, show_time)
                     and self.seat_selection(chat_id) == selection
                     and wants_this_many(chat_id)
@@ -3030,6 +3054,12 @@ class StateStore(MovieStateMixin):
                      and (not explicit_movie_only or movie_no in self.selected_movies(chat_id))))
                 and self.wants_show_date(chat_id, show_date))
 
+    def _seat_chat_ids(self) -> Iterable[str]:
+        subscribers = self.data["subscribers"]
+        if self.operator_seat_chat_id:
+            return (self.operator_seat_chat_id,) if self.operator_seat_chat_id in subscribers else ()
+        return subscribers
+
     def _wants_seat_show(self, chat_id, movie_no, show_date, show_time) -> bool:
         return (ALERT_SEATS in ALERT_MODES[self.alert_mode(chat_id)]
                 and self.wants_movie(chat_id, movie_no)
@@ -3042,7 +3072,7 @@ class StateStore(MovieStateMixin):
         # detail request. Ignore those filters here, but never at delivery.
         with self._lock:
             return any(self._wants_seat_show(chat_id, movie_no, show_date, show_time)
-                       for chat_id in self.data["subscribers"])
+                       for chat_id in self._seat_chat_ids())
 
     def mark_seat_map_stale(self, key: str) -> bool:
         with self._lock:
@@ -3692,6 +3722,8 @@ class Watcher(MovieWatcherMixin):
             timeout=config.request_timeout_seconds,
         )
         self.state = StateStore(config.state_file, sweet_only=config.seat_alert_sweet_only)
+        if config.operator_seat_alerts:
+            self.state.operator_seat_chat_id = config.telegram_chat_id
         self._telegram_send_gate = threading.Lock()
         self._last_cgv_request_finished_at: float | None = None
         self._telegram_broadcast_limiter = _BroadcastRateLimiter(
@@ -4829,6 +4861,8 @@ class Watcher(MovieWatcherMixin):
                 movie_no=movie_no,
             )
         )
+        if self.config.operator_seat_alerts and category in SEAT_ALERT_CATEGORIES:
+            subscriber_ids = tuple(c for c in subscriber_ids if c == self.config.telegram_chat_id)
         if self.config.opening_channel_id:
             subscriber_ids = tuple(c for c in subscriber_ids if c != self.config.opening_channel_id)
         if subscriber_ids and self._delivery_worker_running():
@@ -4857,6 +4891,8 @@ class Watcher(MovieWatcherMixin):
             try:
                 rendered = localize_alert(text, self.state.language(chat_id)) if category in {ALERT_OPEN, ALERT_SEATS, ALERT_SEATS_SWEET, ALERT_SEATS_UNCLASSIFIED} else text
                 self._send_telegram(rendered, chat_id=chat_id)
+                if self.config.operator_seat_alerts and category in SEAT_ALERT_CATEGORIES:
+                    self.logger.info("운영자 개인 취소표 Telegram 전송 성공")
             except TelegramError as exc:
                 return chat_id, exc
             return chat_id, None
@@ -5055,6 +5091,10 @@ class Watcher(MovieWatcherMixin):
             if chat_id == self.config.opening_channel_id and category != ALERT_CHANNEL_OPEN:
                 changed = self.state.remove_pending_delivery(key) or changed
                 continue
+            if (self.config.operator_seat_alerts and category in SEAT_ALERT_CATEGORIES
+                    and chat_id != self.config.telegram_chat_id):
+                changed = self.state.remove_pending_delivery(key) or changed
+                continue
             # A previous release may have queued a picker prompt just before
             # the switch. Keep real opening/seat deliveries and their dedup keys.
             if ((self.config.sitewide_rotation and category == "movie")
@@ -5136,6 +5176,8 @@ class Watcher(MovieWatcherMixin):
             try:
                 rendered = localize_alert(record["text"], self.state.language(chat_id)) if record["category"] in {ALERT_OPEN, ALERT_SEATS, ALERT_SEATS_SWEET, ALERT_SEATS_UNCLASSIFIED} else record["text"]
                 self._send_telegram(rendered, chat_id=chat_id, **({"reply_markup": record["reply_markup"]} if record.get("reply_markup") else {}))
+                if self.config.operator_seat_alerts and record["category"] in SEAT_ALERT_CATEGORIES:
+                    self.logger.info("운영자 개인 취소표 Telegram 전송 성공")
             except TelegramError as exc:
                 return key, chat_id, exc
             return key, chat_id, None
@@ -5398,7 +5440,7 @@ class Watcher(MovieWatcherMixin):
                 "\n잔여 좌석 대상 변경: /seat"
                 "\n예매 가능 최소 좌석 변경: /count"
             )
-            if mode == ALERT_MODE_OPEN_ONLY and not self.config.open_only_mode:
+            if mode == ALERT_MODE_OPEN_ONLY and not self.config.openings_only_for(chat_id):
                 reply += "\n\n💺 취소표 알림도 받고 싶다면 /mode 에서 알림 종류를 변경해주세요."
         else:
             prompt = (
@@ -5413,7 +5455,7 @@ class Watcher(MovieWatcherMixin):
             reply += f"\n\n{seat_status}"
         if send_status := self.telegram_send_status_text():
             reply += f"\n\n{send_status}"
-        if self.config.open_only_mode:
+        if self.config.openings_only_for(chat_id):
             reply = self._open_only_command_reply("/status", chat_id, reply)
         return self._public_reply("/status", chat_id, reply)
 
@@ -5649,7 +5691,7 @@ class Watcher(MovieWatcherMixin):
                 return (f"알 수 없는 알림 종류입니다.\n\n{MODE_GUIDE}", False)
 
         current = self.state.alert_mode(chat_id)
-        if self.config.open_only_mode and self.state.is_subscribed(chat_id):
+        if self.config.openings_only_for(chat_id) and self.state.is_subscribed(chat_id):
             if requested not in {ALERT_MODE_OPEN_ONLY}:
                 return (
                     "🎟️ 현재 봇은 신규 오픈 전용으로 운영 중입니다.\n"
@@ -5677,11 +5719,13 @@ class Watcher(MovieWatcherMixin):
             )
 
         changed = self.state.set_alert_mode(chat_id, requested)
-        label = ALERT_MODE_LABELS[requested]
+        label = ALERT_MODE_LABELS[self.state.alert_mode(chat_id)]
+        if self.config.operator_seat_alerts and chat_id == self.config.telegram_chat_id and requested == ALERT_MODE_OPEN_ONLY:
+            return ("운영자 개인 취소표 수신이 켜져 있습니다. 현재 수신: " + label, changed)
         # Every label ends in a consonant, so "으로" is always the right particle.
         if not changed:
             return (f"🔔 이미 '{label}'으로 설정되어 있습니다.", False)
-        if self.config.open_only_mode:
+        if self.config.openings_only_for(chat_id):
             return (f"✅ 알림 종류를 '{label}'으로 변경했습니다.\n상영일 선택: /day", True)
         return (
             f"✅ 알림 종류를 '{label}'으로 변경했습니다.\n\n{MODE_GUIDE}",
@@ -6011,7 +6055,7 @@ class Watcher(MovieWatcherMixin):
                     chat_id, command, argument
                 )
                 state_changed = state_changed or mode_changed
-            elif self.config.open_only_mode and command in (
+            elif self.config.openings_only_for(chat_id) and command in (
                 SEAT_SELECTION_COMMANDS | MIN_SEATS_COMMANDS | SEAT_TIME_COMMANDS | SEAT_DATE_COMMANDS
             ):
                 reply = (
@@ -6197,7 +6241,7 @@ class Watcher(MovieWatcherMixin):
             else:
                 reply = "사용 가능한 명령어를 보려면 /help를 보내주세요."
 
-            if self.config.open_only_mode and command != "/status":
+            if self.config.openings_only_for(chat_id) and command != "/status":
                 reply = self._open_only_command_reply(command, chat_id, reply)
 
             if (
@@ -6215,7 +6259,7 @@ class Watcher(MovieWatcherMixin):
             if (command in {"/start", "/subscribe"}
                     and self.config.multi_movie_enabled and self.state.is_subscribed(chat_id)):
                 if self.config.all_imax_movies:
-                    reply = (public_welcome(self.state.language(chat_id), self.config) if added
+                    reply = (public_welcome(self.state.language(chat_id), self.config.display_config(chat_id)) if added
                              else self._public_reply("/status", chat_id, ""))
                 else:
                     reply, reply_markup = self._movie_start_reply(chat_id, chat_type)
@@ -6468,7 +6512,7 @@ class Watcher(MovieWatcherMixin):
                     session for session in sessions if session not in new_sessions
                 ]
                 if new_sessions:
-                    if self.config.seat_poll_interval_seconds:
+                    if self.config.split_seat_checks:
                         self._alert_new_sessions_only(new_sessions, tally)
                     else:
                         self._alert_for_sessions(new_sessions, tally)
@@ -6478,7 +6522,7 @@ class Watcher(MovieWatcherMixin):
                 if existing_sessions:
                     if not self.config.open_only_mode:
                         existing_sessions = [s for s in existing_sessions if self._seat_audience(s, tally)]
-                    if self.config.seat_poll_interval_seconds:
+                    if self.config.split_seat_checks:
                         if not self.config.open_only_mode:
                             self._queue_seat_checks(existing_sessions)
                     else:
@@ -6493,6 +6537,8 @@ class Watcher(MovieWatcherMixin):
             tally.dirty = True
 
     def _seat_audience(self, session: BookingSession, tally: "_CycleTally") -> bool:
+        if self.config.operator_seat_alerts and session.regular_room:
+            return False
         if self.state.has_seat_audience(session.movie_no or self.config.movie_no,
                                         session.date, session.start_time):
             return True
@@ -6541,7 +6587,7 @@ class Watcher(MovieWatcherMixin):
         processed = 0
         # Leave room for a complete request timeout, the shared pacing delay,
         # and local persistence. Do not start a seat request at the minute edge.
-        reserve = self.config.request_timeout_seconds + self.config.cgv_request_spacing_seconds + 1
+        reserve = self.config.request_timeout_seconds + self._cgv_spacing() + 1
         for key, session in self._seat_fresh.items():
             if key not in self._seat_pending and self._seat_next_due.get(key, 0.0) + reserve < deadline:
                 self._seat_pending[key] = session
@@ -6743,6 +6789,9 @@ class Watcher(MovieWatcherMixin):
                     snapshots[key] = self.cgv.fetch_seat_snapshot(session)
                     if session.screen_no and session.screen_sequence:
                         freshly_fetched.add(key)
+                        if self.config.operator_seat_alerts:
+                            self.logger.info("운영자 좌석 상세 응답: %s",
+                                             "좌석표 확인" if snapshots[key].seat_map_complete else "좌석표 불완전")
                         self._clear_seat_backoff()
                 except FetchError as exc:
                     message = str(exc)
@@ -7089,13 +7138,19 @@ class Watcher(MovieWatcherMixin):
             if tally.rate_limited:
                 break
             core = day in plan.core_dates
+            deadline = None
             if not core:
                 earliest = time.monotonic()
                 if self._last_cgv_request_finished_at is not None:
                     earliest = max(earliest, self._last_cgv_request_finished_at + self._cgv_spacing())
-                if earliest + 1.5 > finish_by:
+                deadline = finish_by
+                if self.config.operator_seat_alerts and self._seat_fresh and not self._seat_lookup_paused() and any(
+                    self._seat_next_due.get(key, 0.0) <= earliest for key in self._seat_fresh
+                ):
+                    deadline -= self.config.request_timeout_seconds + self._cgv_spacing() + 1
+                if earliest + 1.5 > deadline:
                     break
-            self._scan_and_alert((day,), errors, tally, deadline=None if core else finish_by)
+            self._scan_and_alert((day,), errors, tally, deadline=deadline)
             attempted.append(day)
             if tally.rate_limited or self.dry_run:
                 continue
@@ -7249,7 +7304,7 @@ class Watcher(MovieWatcherMixin):
                              start, end, ", ".join(d.isoformat() for d in plan.monthly_rotation
                                                    if d in attempted and d not in errors) or "-")
 
-        if self.config.seat_poll_interval_seconds and not self.config.open_only_mode:
+        if self.config.split_seat_checks and not self.config.open_only_mode:
             self.logger.info(
                 "신규 일정 확인 완료: %.1f초, 신규 %d개, 이전 주기 이월 좌석 작업 %d개",
                 time.monotonic() - cycle_started, tally.new_sessions, len(self._seat_pending),
@@ -7644,7 +7699,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "완료" if watcher.state.movie_catalog_ready() else "수집 중")
     if config.seat_alert_sweet_only:
         logger.info("잔여좌석 명당 전용 운영: 새 명당 좌석이 생길 때만 알림, 동일·감소·명당 밖 변화 생략, 신규 오픈 좌석 제한 없음")
-    if config.open_only_mode:
+    if config.operator_seat_alerts:
+        logger.info("운영자 개인 취소표 감지 활성: 기존 좌석 조회·필터 적용, 취소표 수신자는 운영자 개인 채팅")
+    elif config.open_only_mode:
         logger.info("신규 오픈 전용 운영: 일정 API만 조회, 좌석 API·취소표 알림 중단")
     else:
         logger.info("신규 오픈·잔여 좌석 운영: 좌석 API 403·429 대기는 일정 조회와 분리")

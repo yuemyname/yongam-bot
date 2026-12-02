@@ -412,9 +412,10 @@ class MovieWatcherMixin:
 
     def _movie_start_reply(self, chat_id, chat_type):
         """Open the cached movie picker without changing existing preferences."""
+        config = self.config.display_config(chat_id)
         lang = self.state.language(chat_id)
         if chat_type != "private":
-            if self.config.optional_movie_picker:
+            if config.optional_movie_picker:
                 return self._public_reply("/status", chat_id, "") + choose(lang,
                     "\n\n영화 선택 버튼은 봇과의 개인 채팅에서 사용할 수 있어요.",
                     "\n\nThe movie picker is available in private chats with the bot."), None
@@ -424,7 +425,7 @@ class MovieWatcherMixin:
         intro = choose(lang,
             "✅ 용산 IMAX 알림 구독 중\n",
             "✅ Subscribed to Yongsan IMAX alerts\n")
-        if not self.config.optional_movie_picker:
+        if not config.optional_movie_picker:
             intro += choose(lang,
                 "기존 영화 선택과 알림 설정은 유지했습니다. 아래에서 영화를 추가·해제할 수 있어요.\n\n",
                 "Your movie choices and alert settings are unchanged. Add or remove movies below.\n\n") if self.state.selected_movies(chat_id) else choose(lang,
@@ -434,7 +435,7 @@ class MovieWatcherMixin:
         mode_labels = {"open": ("신규 오픈만", "Openings only"),
                        "all": ("신규 오픈 + 잔여좌석", "Openings + seats"),
                        "seats": ("잔여좌석만", "Seats only")}
-        if self.config.optional_movie_picker and self.config.open_only_mode:
+        if config.optional_movie_picker and config.open_only_mode:
             mode_labels["all"] = mode_labels["open"]
             mode_labels["seats"] = ("받지 않음 (취소표 중단)", "Off (seat alerts disabled)")
         intro += choose(lang, f"🔔 알림 종류: {mode_labels[mode][0]}\n\n",
@@ -443,7 +444,7 @@ class MovieWatcherMixin:
         footer = choose(lang,
             "\n\n/movies — 영화 선택 다시 열기\n/status — 현재 설정\n/mode — 알림 종류 선택\n/desc — 자세한 사용법\n/language — 한국어 / English",
             "\n\n/movies — Reopen movie selection\n/status — Current settings\n/mode — Choose alert types\n/desc — Full guide\n/language — 한국어 / English")
-        if notes := _public_service_notes(lang, self.config):
+        if notes := _public_service_notes(lang, config):
             footer += "\n\n" + notes
         if any((self.cgv_recovery_status_text(), self.seat_api_status_text(), self.telegram_send_status_text())):
             footer += choose(lang,
@@ -521,7 +522,7 @@ class MovieWatcherMixin:
             # when deploying. Save this flag with the durable outbox below.
             if subscriber.get("welcome_pending") is True:
                 self.state.queue_pending_delivery(chat_id,
-                    public_welcome(self.state.language(chat_id), self.config), "movie_welcome")
+                    public_welcome(self.state.language(chat_id), self.config.display_config(chat_id)), "movie_welcome")
                 subscriber["welcome_pending"] = False
 
     def _queue_movie_summary(self, chat_id, movie_no):
@@ -557,31 +558,32 @@ class MovieWatcherMixin:
 
     def _public_reply(self, command, chat_id, original):
         """Render built-in UI only. Operator-authored announcements are untouched."""
+        config = self.config.display_config(chat_id)
         lang = self.state.language(chat_id)
-        if command in {"/status", "/start", "/subscribe"} and (self.config.multi_movie_enabled or lang == "en"):
+        if command in {"/status", "/start", "/subscribe"} and (config.multi_movie_enabled or lang == "en"):
             if not self.state.is_subscribed(chat_id):
-                return choose(lang, "🔕 현재 구독 중이 아닙니다.\n/start — 구독\n/language — 언어 선택", "🔕 Not subscribed.\n/start — Subscribe\n/language — Language") + (choose(lang, "\n현재 신규 구독 중단 중입니다.", "\nNew subscriptions are currently closed.") if not self.config.new_subscriptions_enabled else "")
+                return choose(lang, "🔕 현재 구독 중이 아닙니다.\n/start — 구독\n/language — 언어 선택", "🔕 Not subscribed.\n/start — Subscribe\n/language — Language") + (choose(lang, "\n현재 신규 구독 중단 중입니다.", "\nNew subscriptions are currently closed.") if not config.new_subscriptions_enabled else "")
             catalog = self.state.movie_catalog()
             titles = ", ".join(catalog.get(n, {}).get("title", n) for n in self.state.selected_movies(chat_id)) or choose(lang, "없음", "None")
-            all_films = self.config.all_imax_movies
+            all_films = config.all_imax_movies
             movie_line = choose(lang, "용산 IMAX 모든 영화", "All Yongsan IMAX films") if all_films else titles
             picker_link = "" if all_films else choose(lang, "/movies — 영화 선택\n", "/movies — Choose movies\n")
             scope_note = choose(lang, "신규 오픈은 알림 종류·요일만 적용합니다. 날짜·시간·좌석 조건은 취소표에만 적용합니다.", "Opening alerts use mode and show days only. Date, time and seat filters apply only to seat alerts.") if all_films else choose(lang, "새 영화는 발견 안내만 보내며 자동 구독되지 않습니다. 신규 오픈은 선택 영화·알림 종류·요일만 적용하고 좌석·날짜·시간 제한은 무시합니다.", "New movies are announced, not automatically selected. Opening alerts use movie, mode and weekday settings only; seat/date/time restrictions do not apply.")
             mode = self.state.alert_mode(chat_id)
-            if self.config.optional_movie_picker:
+            if config.optional_movie_picker:
                 scope = self.state.movie_scope(chat_id)
                 if scope != "selected":
                     movie_line = movie_scope_label(lang, scope)
                 scope_note = optional_movie_rule(lang)
             days = self.state.show_day_selection(chat_id)
-            if self.config.optional_movie_picker and self.config.open_only_mode:
+            if config.optional_movie_picker and config.open_only_mode:
                 enabled = mode != "seats" and scope != "none"
                 text = choose(lang,
                     f"✅ 용산 IMAX 알림 구독 중\n🎬 알림 대상: {movie_line}\n신규 오픈 알림: {'받음' if enabled else '받지 않음'}\n상영 요일: {'토·일' if days == 'weekend' else '모든 요일'}",
                     f"✅ Subscribed to Yongsan IMAX alerts\n🎬 Movies: {movie_line}\nOpening alerts: {'On' if enabled else 'Off'}\nShow days: {'Sat/Sun' if days == 'weekend' else 'Every day'}")
                 text += "\n\n" + picker_link + choose(lang, "/day — 요일 설정\n/language — 한국어 / English\n/stop — 해지",
                                                         "/day — Show days\n/language — 한국어 / English\n/stop — Unsubscribe")
-                text += "\n\n" + _public_service_notes(lang, self.config)
+                text += "\n\n" + _public_service_notes(lang, config)
                 if any((self.cgv_recovery_status_text(), self.seat_api_status_text(), self.telegram_send_status_text())):
                     text += choose(lang, "\n⚠️ 조회 또는 발송에 대기/중단 상태가 있습니다.", "\n⚠️ Lookups or delivery are paused/delayed.")
                 return text
@@ -593,7 +595,7 @@ class MovieWatcherMixin:
             text = choose(lang,
                 f"✅ 용산 IMAX 알림 구독 중\n\n🎬 {'알림 대상' if all_films else '선택한 영화'}: {movie_line}\n알림 종류: {mode_label[0]}\n상영 요일: {'토·일' if days == 'weekend' else '모든 요일'}\n잔여좌석 날짜: {date_label}\n잔여좌석 시간: {time_label} (한국시간)\n좌석 범위: {'명당' if self.state.seat_selection(chat_id) == 'sweet' else 'A열 제외'}\n최소 좌석: {self.state.min_seats(chat_id)}석\n\n{picker_link}/mode · /day · /date · /time · /seat · /count — 설정\n/language — 한국어 / English\n/desc — 사용 방법 · /stop — 해지\n\n{scope_note}",
                 f"✅ Subscribed to Yongsan IMAX alerts\n\n🎬 Movies: {movie_line}\nAlerts: {mode_label[1]}\nShow days: {'Sat/Sun' if days == 'weekend' else 'Every day'}\nSeat-alert dates: {date_label}\nSeat-alert times: {time_label} (Korea time)\nSeats: {'Sweet spots' if self.state.seat_selection(chat_id) == 'sweet' else 'All except row A'}\nMinimum seats: {self.state.min_seats(chat_id)}\n\n{picker_link}/mode · /day · /date · /time · /seat · /count — Settings\n/language — 한국어 / English\n/desc — Guide · /stop — Unsubscribe\n\n{scope_note}")
-            if self.config.open_only_mode:
+            if config.open_only_mode:
                 text += choose(lang, "\n⚠️ 현재 신규 오픈 전용 운영 중입니다. 좌석 조회는 중단되어 있습니다.", "\n⚠️ Openings-only operation: seat lookups are disabled.")
             elif mode == "open":
                 text += choose(lang,
@@ -604,15 +606,15 @@ class MovieWatcherMixin:
                 text += choose(lang, "\n⚠️ 조회 또는 발송에 대기/중단 상태가 있습니다. 운영자에게 문의해주세요.", "\n⚠️ Lookups or delivery are paused/delayed. Contact the operator.")
             return text
         if command in {"/help", "/desc", "/description"} and (
-            self.config.multi_movie_enabled or self.config.open_only_mode or lang == "en"
+            config.multi_movie_enabled or config.open_only_mode or lang == "en"
         ):
             # Help is a command index; description is a separate, detailed guide.
             renderer = public_help if command == "/help" else public_guide
-            return renderer(lang, self.config)
+            return renderer(lang, config)
         if lang != "en":
             return original
         if command in {"/stop", "/unsubscribe"}:
-            return "🔕 Unsubscribed. /start to subscribe again.\n/language — Language" + ("\nNew subscriptions are currently closed." if not self.config.new_subscriptions_enabled else "")
+            return "🔕 Unsubscribed. /start to subscribe again.\n/language — Language" + ("\nNew subscriptions are currently closed." if not config.new_subscriptions_enabled else "")
         if command in {"/developer", "/coffee", "/donate"}:
             return ("💬 Developer contact (not CGV support)\nhttps://www.instagram.com/silverflowerstar/" if command == "/developer" else "☕ Support the developer on Buy Me a Coffee\nhttps://buymeacoffee.com/yuemyname\nAll alerts are available regardless of donations.")
         if re.fullmatch(r"/(mode.*|alert|day.*|date.*|time.*|seat.*|count.*)", command):
@@ -620,7 +622,7 @@ class MovieWatcherMixin:
                 return "Please subscribe with /start first."
             error = any(x in original for x in ("알 수 없는", "형식을", "입력해", "올바른", "이전일", "빠를", "잘못", "유효", "존재하지", "종료일은", "시작일이"))
             prefix = "⚠️ Invalid setting. See the formats below.\n\n" if error else "Settings (saved values shown below):\n\n"
-            if self.config.seat_alert_sweet_only and command.startswith("/seat"):
+            if config.seat_alert_sweet_only and command.startswith("/seat"):
                 prefix += "Sweet spots only (operator policy). /seat_all cannot enable all seats.\nF/G 16–29 · H/I 13–32 · J/K/L 11–34\n\n"
             return prefix + self._public_reply("/status", chat_id, "") + "\n\n" + EN_SETTINGS
         # Admin commands contain user-authored labels/prose; don't translate
@@ -649,7 +651,10 @@ def _public_service_notes(lang, config):
         notes.append(guide)
     if config.doomsday_regular:
         notes.append(regular_opening_note(lang))
-    if config.open_only_mode:
+    if config.operator_seat_alerts and config.open_only_mode:
+        notes.append(choose(lang, "일반 구독자는 신규 오픈 알림만 받을 수 있습니다.",
+                            "Public subscribers can receive opening alerts only."))
+    elif config.open_only_mode:
         notes.append(choose(lang,
             "⚠️ 현재 신규 오픈 전용 운영 중입니다. 잔여좌석 조회·알림은 중단되어 있습니다. 기존 '잔여좌석만' 구독자의 신규 오픈 수신 설정: /mode_open",
             "⚠️ Openings-only operation: seat lookups/alerts are disabled. If you selected seats only, use /mode_open to receive opening alerts."))
