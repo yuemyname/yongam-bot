@@ -662,12 +662,33 @@ class Config:
     private_dune_sweet: bool = False
 
     @property
+    def public_open_only(self) -> bool:
+        return self.open_only_mode or self.private_dune_sweet
+
+    @property
+    def private_dune_detail(self) -> bool:
+        return self.private_dune_sweet and not self.open_only_mode
+
+    def private_dune_scope(self, recipient, movie, day, clock) -> bool:
+        return bool(self.private_dune_sweet
+                    and self.site_no == "0013" and movie == PRIVATE_DUNE_MOVIE
+                    and isinstance(recipient, str) and re.fullmatch(r"[1-9][0-9]*", recipient)
+                    and recipient == self.telegram_chat_id and recipient != self.opening_channel_id
+                    and isinstance(day, str) and PRIVATE_DUNE_START <= day <= PRIVATE_DUNE_END
+                    and re.fullmatch(r"(?:19|2[0-9]|3[0-9]|4[0-7]):[0-5][0-9]", str(clock)))
+
+    def private_dune_showing(self, session: BookingSession) -> bool:
+        return bool(session.screen_no == "018" and session.screen_sequence and not session.regular_room
+                    and self.private_dune_scope(self.telegram_chat_id, session.movie_no,
+                                                session.date, session.start_time))
+
+    @property
     def sitewide_rotation(self) -> bool:
         return self.multi_movie_enabled and not self.movie_selection_required
 
     @property
     def continuous_opening_scan(self) -> bool:
-        return (self.monthly_fill_idle and self.sitewide_rotation and self.open_only_mode
+        return (self.monthly_fill_idle and self.sitewide_rotation and self.public_open_only
                 and self.scan_mode == SCAN_MODE_MONTHLY)
 
     @property
@@ -676,7 +697,7 @@ class Config:
 
     @property
     def doomsday_regular(self) -> bool:
-        return self.site_no == "0013" and self.optional_movie_picker and self.open_only_mode
+        return self.site_no == "0013" and self.optional_movie_picker and self.public_open_only
 
     @property
     def all_imax_movies(self) -> bool:
@@ -788,10 +809,10 @@ class Config:
             value("OPEN_ONLY_MODE", "false"), name="OPEN_ONLY_MODE"
         )
         private_dune = _parse_bool(value("OPERATOR_DUNE_SWEET", "false"), name="OPERATOR_DUNE_SWEET")
-        if private_dune and (not open_only_mode or not re.fullmatch(r"[1-9][0-9]*", chat_id)):
-            raise ConfigurationError("운영자 명당 알림은 신규 오픈 전용 운영과 개인 채팅 ID가 필요합니다.")
+        if private_dune and not re.fullmatch(r"[1-9][0-9]*", chat_id):
+            raise ConfigurationError("운영자 명당 알림에는 운영자 개인 채팅 ID가 필요합니다.")
         header_probe_id = value("CGV_HEADER_PROBE_REQUEST_ID")
-        if open_only_mode and header_probe_id and value("CGV_HEADER_PROBE_SEAT_URL"):
+        if (open_only_mode or private_dune) and header_probe_id and value("CGV_HEADER_PROBE_SEAT_URL"):
             raise ConfigurationError("신규 오픈 전용 모드에서는 좌석 API 진단을 실행할 수 없습니다.")
         header_probe_date = None
         if header_probe_id:
@@ -1824,7 +1845,10 @@ class CgvClient:
         )
 
     def fetch_seat_snapshot(self, session: BookingSession) -> SeatSnapshot:
-        if self.config.open_only_mode:
+        if self.config.private_dune_detail:
+            if not self.config.private_dune_showing(session):
+                raise FetchError("운영자 명당 테스트 범위 밖의 좌석 조회입니다.")
+        elif self.config.open_only_mode:
             raise FetchError("신규 오픈 전용 모드에서는 좌석 API를 호출하지 않습니다.")
         if session.remaining_seats is None:
             raise FetchError("상영 일정 응답에 잔여 좌석 수가 없습니다.")
@@ -1847,7 +1871,7 @@ class CgvClient:
             f"{self.config.seat_api_url}?{query}", referer=DEFAULT_SEAT_PAGE_URL,
             # Split polling budgets one request before the next schedule scan;
             # transport retries/redirects must not silently double that budget.
-            single_attempt=bool(self.config.seat_poll_interval_seconds),
+            single_attempt=bool(self.config.seat_poll_interval_seconds or self.config.private_dune_detail),
         )
         return extract_seat_snapshot(
             payload, scheduled_remaining=session.remaining_seats
@@ -3823,7 +3847,7 @@ class Watcher(MovieWatcherMixin):
             return True
 
     def seat_api_status_text(self) -> str:
-        if self.config.open_only_mode or not self._seat_lookup_paused():
+        if self.config.public_open_only or not self._seat_lookup_paused():
             return ""
         record = self.state.seat_api_backoff()
         try:
@@ -4259,7 +4283,7 @@ class Watcher(MovieWatcherMixin):
             if day in gaps:
                 continue  # The same fresh schedule also feeds seat checks.
             day_text = day.isoformat()
-            shows = () if self.config.open_only_mode else self.state.cached_show_times(day_text)
+            shows = () if self.config.public_open_only else self.state.cached_show_times(day_text)
             wanted = False
             for number, start_time in shows:
                 starts = BookingSession(day_text, start_time).start_datetime(self.config.timezone_name)
@@ -4811,7 +4835,7 @@ class Watcher(MovieWatcherMixin):
 
         if category == ALERT_PRIVATE_DUNE:
             return 0, 0, 0  # This category is never a broadcast.
-        if self.config.open_only_mode and category in {
+        if self.config.public_open_only and category in {
             ALERT_SEATS, ALERT_SEATS_SWEET, ALERT_SEATS_UNCLASSIFIED,
         }:
             return 0, 0, 0
@@ -4947,14 +4971,6 @@ class Watcher(MovieWatcherMixin):
             record["chat_id"], ALERT_OPEN, record.get("movie_no") or self.config.movie_no, record.get("show_date"),
             explicit_movie_only=record.get("explicit_movie_only"), doomsday_debut=record.get("doomsday_debut"))
 
-    def _private_dune_scope(self, recipient, movie, day, clock):
-        return (self.config.private_dune_sweet and self.config.open_only_mode
-                and self.config.site_no == "0013" and movie == PRIVATE_DUNE_MOVIE
-                and isinstance(recipient, str) and re.fullmatch(r"[1-9][0-9]*", recipient)
-                and recipient == self.config.telegram_chat_id and recipient != self.config.opening_channel_id
-                and isinstance(day, str) and PRIVATE_DUNE_START <= day <= PRIVATE_DUNE_END
-                and re.fullmatch(r"(?:19|2[0-9]|3[0-9]|4[0-7]):[0-5][0-9]", str(clock)))
-
     @staticmethod
     def _private_dune_fresh(record, now):
         try:
@@ -4964,66 +4980,85 @@ class Watcher(MovieWatcherMixin):
             return False
 
     def _observe_private_dune(self, payload, sessions):
-        """Use only seat identities actually supplied on this showing; never make a seat request."""
+        """Use embedded seat maps first. Queue missing maps only in the private detail test."""
         if self.dry_run or not self.config.private_dune_sweet or not isinstance(payload, dict):
             return
-        recipient = self.config.telegram_chat_id
         eligible = {(s.date.replace("-", ""), s.start_time, s.screen_sequence): s for s in sessions
-                    if s.screen_no == "018" and s.screen_sequence and not s.regular_room
-                    and self._private_dune_scope(recipient, s.movie_no, s.date, s.start_time)}
-        if not eligible:
-            return
+                    if self.config.private_dune_showing(s)}
         rows = payload.get("data")
-        if not isinstance(rows, list):
+        if not eligible or not isinstance(rows, list):
             return
         verified = unknown = 0
-        changed = queued = False
+        for row in rows:
+            if (not isinstance(row, dict) or row.get("siteNo") != "0013"
+                    or row.get("scnsNo") != "018" or str(row.get("movNo")) != PRIVATE_DUNE_MOVIE):
+                continue
+            session = eligible.get((str(row.get("scnYmd")), _normalize_time(row.get("scnsrtTm")), str(row.get("scnSseq"))))
+            if (session is None or session.remaining_seats is None
+                    or session.remaining_seats != _nonnegative_int(row.get("frSeatCnt"))):
+                continue
+            if session.remaining_seats == 0:
+                self._record_private_dune_seats(session, [])
+                continue
+            seats = row.get("seats", row.get("seatList"))
+            if isinstance(seats, list) and seats and all(isinstance(v, dict)
+                    and v.get("seatLocNo") and v.get("seatStusCd") and
+                    str(v.get("seatSaleYn", "")).upper() in {"Y", "N"} for v in seats):
+                sweet = _sweet_seat_snapshot(extract_seat_snapshot(seats, scheduled_remaining=session.remaining_seats))
+                if sweet is not None:
+                    verified += 1
+                    self._record_private_dune_seats(session, [r + n for r, n in sweet.available_seats])
+                    continue
+            unknown += 1
+            if self.config.private_dune_detail:
+                self._queue_seat_checks([session])
+        self.logger.info("운영자 듄 3 저녁 명당: 좌석표 확인 %d회차, 번호 미제공·불완전 %d회차", verified, unknown)
+
+    def _record_private_dune_seats(self, session: BookingSession, labels: list[str]) -> None:
+        recipient = self.config.telegram_chat_id
+        key = f"{session.date}:{session.start_time}:{session.screen_sequence}"
+        queued = False
         with self.state._lock:
             history = self.state.data.setdefault("operator_dune_sweet_baselines", {})
-            for row in rows:
-                if (not isinstance(row, dict) or row.get("siteNo") != "0013"
-                        or row.get("scnsNo") != "018" or str(row.get("movNo")) != PRIVATE_DUNE_MOVIE):
-                    continue
-                s = eligible.get((str(row.get("scnYmd")), _normalize_time(row.get("scnsrtTm")), str(row.get("scnSseq"))))
-                if s is None or s.remaining_seats is None or s.remaining_seats != _nonnegative_int(row.get("frSeatCnt")):
-                    continue
-                key = f"{s.date}:{s.start_time}:{s.screen_sequence}"
-                if s.remaining_seats == 0:
-                    labels = []
-                else:
-                    # Never borrow another showing's map or infer numbers from the count.
-                    seats = row.get("seats", row.get("seatList"))
-                    if not isinstance(seats, list) or not seats or not all(isinstance(v, dict)
-                            and v.get("seatLocNo") and v.get("seatStusCd") and
-                            str(v.get("seatSaleYn", "")).upper() in {"Y", "N"} for v in seats):
-                        unknown += 1
-                        continue
-                    sweet = _sweet_seat_snapshot(extract_seat_snapshot(seats, scheduled_remaining=s.remaining_seats))
-                    if sweet is None:
-                        unknown += 1
-                        continue
-                    verified += 1
-                    labels = [r + n for r, n in sweet.available_seats]
-                previous = history.get(key)
-                if labels == previous:
-                    continue
-                history[key] = labels
-                changed = True
-                if not isinstance(previous, list):  # silent initial baseline
-                    continue
-                added = [seat for seat in labels if seat not in previous]
-                if not added:
-                    continue
+            previous = history.get(key)
+            if labels == previous:
+                return
+            history[key] = labels
+            added = [seat for seat in labels if seat not in previous] if isinstance(previous, list) else []
+            if added:
                 heading = ("Dune 3 IMAX · Newly available preferred seats" if self.state.language(recipient) == "en"
                            else "듄 3 용산 IMAX · 새로 풀린 명당 좌석")
-                text = f"💺 {heading}\n{s.date} {s.start_time}\n{', '.join(added)}\n{booking_url_for_session(s, self.config)}"
-                queued |= self.state.queue_pending_delivery(recipient, text, ALERT_PRIVATE_DUNE,
-                    movie_no=s.movie_no, show_date=s.date, show_time=s.start_time, private_seats=(key, added))
-            if changed:
-                self.state.save()  # seat identities and private delivery commit together
+                text = f"💺 {heading}\n{session.date} {session.start_time}\n{', '.join(added)}\n{booking_url_for_session(session, self.config)}"
+                queued = self.state.queue_pending_delivery(recipient, text, ALERT_PRIVATE_DUNE,
+                    movie_no=session.movie_no, show_date=session.date, show_time=session.start_time, private_seats=(key, added))
+            self.state.save()
         if queued:
             self._delivery_wake_event.set()
-        self.logger.info("운영자 듄 3 저녁 명당: 좌석표 확인 %d회차, 번호 미제공·불완전 %d회차", verified, unknown)
+
+    def _check_private_dune_detail(self, session: BookingSession, tally: _CycleTally) -> None:
+        self._wait_for_cgv_request_slot()
+        self._last_seat_request_started_at = time.monotonic()
+        tally.seat_map_attempts += 1
+        try:
+            snapshot = self.cgv.fetch_seat_snapshot(session)
+        except FetchError as exc:
+            message = str(exc)
+            tally.seat_detail_errors += 1
+            tally.seat_detail_error_sample = message
+            if "HTTP 403" in message:
+                tally.seat_forbidden_requests += 1
+                self._pause_seat_lookup(403)
+            elif "HTTP 429" in message:
+                tally.seat_rate_limited_requests += 1
+                self._pause_seat_lookup(429)
+            return
+        finally:
+            self._mark_cgv_request_finished()
+        self._clear_seat_backoff()
+        sweet = _sweet_seat_snapshot(snapshot)
+        self.logger.info("운영자 좌석 상세 응답: %s", "좌석표 확인" if sweet is not None else "좌석표 불완전")
+        if sweet is not None:
+            self._record_private_dune_seats(session, [r + n for r, n in sweet.available_seats])
 
     def _retry_pending_deliveries(
         self,
@@ -5064,7 +5099,7 @@ class Watcher(MovieWatcherMixin):
             if self.config.seat_alert_sweet_only and category in {ALERT_SEATS, ALERT_SEATS_UNCLASSIFIED}:
                 changed = self.state.remove_pending_delivery(key) or changed
                 continue
-            if self.config.open_only_mode and category in {
+            if self.config.public_open_only and category in {
                 ALERT_SEATS, ALERT_SEATS_SWEET, ALERT_SEATS_UNCLASSIFIED,
             }:
                 changed = self.state.remove_pending_delivery(key) or changed
@@ -5088,7 +5123,7 @@ class Watcher(MovieWatcherMixin):
                 with self.state._lock:
                     latest = self.state.data.get("operator_dune_sweet_baselines", {}).get(str(record.get("private_show_key")), ())
                 seats = record.get("private_seats")
-                if (not self._private_dune_scope(chat_id, record.get("movie_no"), record.get("show_date"), record.get("show_time"))
+                if (not self.config.private_dune_scope(chat_id, record.get("movie_no"), record.get("show_date"), record.get("show_time"))
                         or not isinstance(seats, list) or not seats or not all(s in latest for s in seats)
                         or not self._private_dune_fresh(record, now)):
                     changed = self.state.remove_pending_delivery(key) or changed
@@ -5214,7 +5249,7 @@ class Watcher(MovieWatcherMixin):
         stats = self.state.subscriber_breakdown()
         total = stats["total"]
         lines = ["📊 구독 현황", f"전체 {total}명"]
-        if self.config.open_only_mode:
+        if self.config.public_open_only:
             lines.append("운영 모드: 신규 오픈 전용 (아래는 저장된 개인 설정)")
 
         chat_labels = {
@@ -5398,7 +5433,7 @@ class Watcher(MovieWatcherMixin):
                 "\n잔여 좌석 대상 변경: /seat"
                 "\n예매 가능 최소 좌석 변경: /count"
             )
-            if mode == ALERT_MODE_OPEN_ONLY and not self.config.open_only_mode:
+            if mode == ALERT_MODE_OPEN_ONLY and not self.config.public_open_only:
                 reply += "\n\n💺 취소표 알림도 받고 싶다면 /mode 에서 알림 종류를 변경해주세요."
         else:
             prompt = (
@@ -5413,7 +5448,7 @@ class Watcher(MovieWatcherMixin):
             reply += f"\n\n{seat_status}"
         if send_status := self.telegram_send_status_text():
             reply += f"\n\n{send_status}"
-        if self.config.open_only_mode:
+        if self.config.public_open_only:
             reply = self._open_only_command_reply("/status", chat_id, reply)
         return self._public_reply("/status", chat_id, reply)
 
@@ -5649,7 +5684,7 @@ class Watcher(MovieWatcherMixin):
                 return (f"알 수 없는 알림 종류입니다.\n\n{MODE_GUIDE}", False)
 
         current = self.state.alert_mode(chat_id)
-        if self.config.open_only_mode and self.state.is_subscribed(chat_id):
+        if self.config.public_open_only and self.state.is_subscribed(chat_id):
             if requested not in {ALERT_MODE_OPEN_ONLY}:
                 return (
                     "🎟️ 현재 봇은 신규 오픈 전용으로 운영 중입니다.\n"
@@ -5681,7 +5716,7 @@ class Watcher(MovieWatcherMixin):
         # Every label ends in a consonant, so "으로" is always the right particle.
         if not changed:
             return (f"🔔 이미 '{label}'으로 설정되어 있습니다.", False)
-        if self.config.open_only_mode:
+        if self.config.public_open_only:
             return (f"✅ 알림 종류를 '{label}'으로 변경했습니다.\n상영일 선택: /day", True)
         return (
             f"✅ 알림 종류를 '{label}'으로 변경했습니다.\n\n{MODE_GUIDE}",
@@ -6011,7 +6046,7 @@ class Watcher(MovieWatcherMixin):
                     chat_id, command, argument
                 )
                 state_changed = state_changed or mode_changed
-            elif self.config.open_only_mode and command in (
+            elif self.config.public_open_only and command in (
                 SEAT_SELECTION_COMMANDS | MIN_SEATS_COMMANDS | SEAT_TIME_COMMANDS | SEAT_DATE_COMMANDS
             ):
                 reply = (
@@ -6197,7 +6232,7 @@ class Watcher(MovieWatcherMixin):
             else:
                 reply = "사용 가능한 명령어를 보려면 /help를 보내주세요."
 
-            if self.config.open_only_mode and command != "/status":
+            if self.config.public_open_only and command != "/status":
                 reply = self._open_only_command_reply(command, chat_id, reply)
 
             if (
@@ -6440,6 +6475,7 @@ class Watcher(MovieWatcherMixin):
                 tally.bookable_movies[label] = tally.bookable_movies.get(label, 0) + 1
             if self.config.multi_movie_enabled and not self.dry_run:
                 self._observe_movies(show_date, sessions)
+            bookable_sessions = sessions
             if self.config.multi_movie_enabled and not self.config.sitewide_rotation and not self.config.opening_channel_id and not self.dry_run:
                 watched = []
                 for session in sessions:
@@ -6447,7 +6483,7 @@ class Watcher(MovieWatcherMixin):
                         watched.append(session)
                     else:
                         key = session.notification_key(site_no=self.config.site_no, movie_no=self.config.movie_no)
-                        if not self.config.open_only_mode:
+                        if not self.config.public_open_only:
                             self._skip_seat_audience(key, tally)
                         if not self.state.was_notified(key):
                             self.state.mark_notified(key, session)
@@ -6476,16 +6512,16 @@ class Watcher(MovieWatcherMixin):
                     # tickets, both for priority and crash-safe de-duplication.
                     self._flush_state(tally)
                 if existing_sessions:
-                    if not self.config.open_only_mode:
+                    if not self.config.public_open_only:
                         existing_sessions = [s for s in existing_sessions if self._seat_audience(s, tally)]
                     if self.config.seat_poll_interval_seconds:
-                        if not self.config.open_only_mode:
+                        if not self.config.public_open_only:
                             self._queue_seat_checks(existing_sessions)
                     else:
                         self._alert_for_sessions(existing_sessions, tally)
             self._flush_state(tally)
             if self.config.private_dune_sweet:
-                self._observe_private_dune(payload, sessions)
+                self._observe_private_dune(payload, bookable_sessions)
 
     def _skip_seat_audience(self, key: str, tally: "_CycleTally") -> None:
         tally.no_seat_audience.add(key)
@@ -6541,7 +6577,7 @@ class Watcher(MovieWatcherMixin):
         processed = 0
         # Leave room for a complete request timeout, the shared pacing delay,
         # and local persistence. Do not start a seat request at the minute edge.
-        reserve = self.config.request_timeout_seconds + self.config.cgv_request_spacing_seconds + 1
+        reserve = self.config.request_timeout_seconds + self._cgv_spacing() + 1
         for key, session in self._seat_fresh.items():
             if key not in self._seat_pending and self._seat_next_due.get(key, 0.0) + reserve < deadline:
                 self._seat_pending[key] = session
@@ -6561,7 +6597,7 @@ class Watcher(MovieWatcherMixin):
                 break
             if due > time.monotonic():
                 time.sleep(max(0.0, due - time.monotonic()))
-            if not self._seat_audience(session, tally):
+            if not self.config.private_dune_detail and not self._seat_audience(session, tally):
                 self._seat_pending.pop(key, None)
                 continue
             current, _closed = self._split_closed_sessions([session])
@@ -6573,7 +6609,10 @@ class Watcher(MovieWatcherMixin):
             if started + reserve >= deadline:
                 break
             self._last_seat_request_started_at = None
-            self._alert_for_sessions([session], tally)
+            if self.config.private_dune_detail:
+                self._check_private_dune_detail(session, tally)
+            else:
+                self._alert_for_sessions([session], tally)
             self._flush_state(tally)
             self._seat_pending.pop(key, None)
             if key in tally.no_seat_audience:
@@ -6629,7 +6668,7 @@ class Watcher(MovieWatcherMixin):
     ) -> None:
         """Read seat detail for one date's sessions and send what qualifies."""
 
-        if self.config.open_only_mode:
+        if self.config.public_open_only:
             self._alert_new_sessions_only(sessions, tally)
             return
 
@@ -7089,13 +7128,21 @@ class Watcher(MovieWatcherMixin):
             if tally.rate_limited:
                 break
             core = day in plan.core_dates
+            schedule_deadline = None
             if not core:
                 earliest = time.monotonic()
                 if self._last_cgv_request_finished_at is not None:
                     earliest = max(earliest, self._last_cgv_request_finished_at + self._cgv_spacing())
-                if earliest + 1.5 > finish_by:
+                # Leave one seat-check slot when a fresh private showing is due.
+                reserve = 0
+                if self.config.private_dune_detail and not self._seat_lookup_paused() and any(
+                    self._seat_next_due.get(key, 0.0) <= earliest for key in self._seat_fresh
+                ):
+                    reserve = self.config.request_timeout_seconds + self._cgv_spacing() + 1
+                schedule_deadline = finish_by - reserve
+                if earliest + 1.5 > schedule_deadline:
                     break
-            self._scan_and_alert((day,), errors, tally, deadline=None if core else finish_by)
+            self._scan_and_alert((day,), errors, tally, deadline=schedule_deadline)
             attempted.append(day)
             if tally.rate_limited or self.dry_run:
                 continue
@@ -7249,7 +7296,7 @@ class Watcher(MovieWatcherMixin):
                              start, end, ", ".join(d.isoformat() for d in plan.monthly_rotation
                                                    if d in attempted and d not in errors) or "-")
 
-        if self.config.seat_poll_interval_seconds and not self.config.open_only_mode:
+        if self.config.private_dune_detail or (self.config.seat_poll_interval_seconds and not self.config.public_open_only):
             self.logger.info(
                 "신규 일정 확인 완료: %.1f초, 신규 %d개, 이전 주기 이월 좌석 작업 %d개",
                 time.monotonic() - cycle_started, tally.new_sessions, len(self._seat_pending),
@@ -7357,6 +7404,12 @@ class Watcher(MovieWatcherMixin):
         # Old Telegram failures must never hold up this cycle's highest-priority
         # work: discovering and announcing a newly opened showing.
         if not self._delivery_worker_running():
+            # Private seat observations are enqueued without a synchronous send.
+            # Include their latest records so --once can deliver a fresh change.
+            if self.config.private_dune_detail:
+                pending_retries = [(k, r) for k, r in pending_retries if r["category"] != ALERT_PRIVATE_DUNE]
+                pending_retries.extend((k, r) for k, r in self.state.pending_deliveries()
+                                       if r["category"] == ALERT_PRIVATE_DUNE)
             self._retry_pending_deliveries(pending_retries)
 
         if tally.verdicts:
@@ -7644,7 +7697,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "완료" if watcher.state.movie_catalog_ready() else "수집 중")
     if config.seat_alert_sweet_only:
         logger.info("잔여좌석 명당 전용 운영: 새 명당 좌석이 생길 때만 알림, 동일·감소·명당 밖 변화 생략, 신규 오픈 좌석 제한 없음")
-    if config.open_only_mode:
+    if config.private_dune_detail:
+        logger.info("운영자 개인 테스트: 듄 3 저녁 명당 좌석 상세 조회 활성, 구독자·채널은 신규 오픈만 발송")
+    elif config.public_open_only:
         logger.info("신규 오픈 전용 운영: 일정 API만 조회, 좌석 API·취소표 알림 중단")
     else:
         logger.info("신규 오픈·잔여 좌석 운영: 좌석 API 403·429 대기는 일정 조회와 분리")

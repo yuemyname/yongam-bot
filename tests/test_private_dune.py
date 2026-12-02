@@ -4,11 +4,12 @@ import logging
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from test_movies import row
-from test_watcher import make_config
-from watcher import ALERT_PRIVATE_DUNE, Config, ConfigurationError, Watcher, _CycleTally, extract_sessions
+from test_watcher import _kst, make_config
+from watcher import (ALERT_PRIVATE_DUNE, ALERT_SEATS_SWEET, CgvClient, Config, ConfigurationError,
+                     FetchError, Watcher, _CycleTally, extract_sessions)
 
 
 class PrivateDuneTests(unittest.TestCase):
@@ -84,13 +85,65 @@ class PrivateDuneTests(unittest.TestCase):
         self.assertFalse(self.w.state.pending_deliveries())
         self.w.telegram.send_message.assert_not_called()
 
-    def test_requires_private_recipient_and_open_only(self):
+    def test_both_private_modes_require_a_personal_chat(self):
         path = self.cfg.project_dir / ".env"
         old = path.read_text()
-        for override in ("OPEN_ONLY_MODE=false", "OPEN_ONLY_MODE=true\nTELEGRAM_CHAT_ID=-100123"):
-            path.write_text(old + "\nOPERATOR_DUNE_SWEET=true\n" + override + "\n")
+        for mode in ("false", "true"):
+            path.write_text(old + f"\nOPERATOR_DUNE_SWEET=true\nOPEN_ONLY_MODE={mode}\n")
+            config = Config.from_env_file(path)
+            self.assertTrue(config.public_open_only)
+            self.assertEqual(config.private_dune_detail, mode == "false")
+            with path.open("a") as file:
+                file.write("TELEGRAM_CHAT_ID=-100123\n")
             with self.assertRaises(ConfigurationError):
                 Config.from_env_file(path)
+
+    def detail_test_setup(self):
+        self.cfg = dataclasses.replace(self.cfg, open_only_mode=False, multi_movie_enabled=True,
+            scan_mode="full", target_start=self.day, target_end=self.day, seat_poll_interval_seconds=0)
+        self.restart()
+        self.w.cgv = CgvClient(self.cfg)
+        self.w.cgv.fetch_date = Mock(return_value={"statusCode": 0, "data": [
+            self.show(), self.show("1850"), self.show("2110", movNo="999"),
+        ]})
+        self.w.cgv._get_json = Mock()
+        self.w.state.add_subscriber("222")
+        clock = patch.object(Config, "local_now", return_value=_kst(self.day))
+        clock.start()
+        self.addCleanup(clock.stop)
+
+    def test_operator_only_detail_from_schedule_to_telegram(self):
+        self.detail_test_setup()
+        self.w.state.queue_pending_delivery("222", "old seat alert", ALERT_SEATS_SWEET)
+        self.w.cgv._get_json.side_effect = [
+            {"data": self.seats(("K", 21))}, {"data": []}, {"data": self.seats(("K", 22))},
+            {"data": self.seats(("K", 22))},
+        ]
+        self.w.run_cycle()
+        opens = self.w.telegram.send_message.call_args_list
+        self.assertIn(self.cfg.opening_channel_id, [call.kwargs["chat_id"] for call in opens])
+        self.assertFalse(any("새로 풀린 명당" in call.args[0] or call.args[0] == "old seat alert" for call in opens))
+        self.w.telegram.send_message.reset_mock()
+        for _ in range(3):
+            self.w.run_cycle()
+        self.assertEqual(self.w.cgv._get_json.call_count, 4)  # one eligible showing per cycle
+        self.w.telegram.send_message.assert_called_once()
+        call = self.w.telegram.send_message.call_args
+        self.assertEqual(call.kwargs["chat_id"], self.cfg.telegram_chat_id)
+        self.assertIn("K22", call.args[0])
+
+    def test_private_detail_backoff_preserves_baseline_and_new_openings(self):
+        self.detail_test_setup()
+        self.w.cgv._get_json.side_effect = [{"data": self.seats(("K", 21))}, FetchError("HTTP 429")]
+        self.w.run_cycle()
+        self.w.run_cycle()
+        self.assertEqual(self.w.state.seat_api_backoff()["status_code"], 429)
+        self.w.cgv.fetch_date.return_value["data"].append(self.show("2320"))
+        self.w.run_cycle()
+        self.assertEqual(self.w.cgv._get_json.call_count, 2)
+        self.assertEqual(list(self.w.state.data["operator_dune_sweet_baselines"].values()), [["K21"]])
+        self.assertTrue(any("23:20" in call.args[0] and call.kwargs["chat_id"] == self.cfg.opening_channel_id
+                            for call in self.w.telegram.send_message.call_args_list))
 
     def test_seat_gone_before_delivery_drops_queued_alert(self):
         self.observe(self.show(frSeatCnt=0))

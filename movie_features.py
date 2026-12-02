@@ -427,7 +427,7 @@ class MovieWatcherMixin:
         mode_labels = {"open": ("신규 오픈만", "Openings only"),
                        "all": ("신규 오픈 + 잔여좌석", "Openings + seats"),
                        "seats": ("잔여좌석만", "Seats only")}
-        if self.config.optional_movie_picker and self.config.open_only_mode:
+        if self.config.optional_movie_picker and self.config.public_open_only:
             mode_labels["all"] = mode_labels["open"]
             mode_labels["seats"] = ("받지 않음 (취소표 중단)", "Off (seat alerts disabled)")
         intro += choose(lang, f"🔔 알림 종류: {mode_labels[mode][0]}\n\n",
@@ -567,7 +567,7 @@ class MovieWatcherMixin:
                     movie_line = movie_scope_label(lang, scope)
                 scope_note = optional_movie_rule(lang)
             days = self.state.show_day_selection(chat_id)
-            if self.config.optional_movie_picker and self.config.open_only_mode:
+            if self.config.optional_movie_picker and self.config.public_open_only:
                 enabled = mode != "seats" and scope != "none"
                 text = choose(lang,
                     f"✅ 용산 IMAX 알림 구독 중\n🎬 알림 대상: {movie_line}\n신규 오픈 알림: {'받음' if enabled else '받지 않음'}\n상영 요일: {'토·일' if days == 'weekend' else '모든 요일'}",
@@ -586,7 +586,7 @@ class MovieWatcherMixin:
             text = choose(lang,
                 f"✅ 용산 IMAX 알림 구독 중\n\n🎬 {'알림 대상' if all_films else '선택한 영화'}: {movie_line}\n알림 종류: {mode_label[0]}\n상영 요일: {'토·일' if days == 'weekend' else '모든 요일'}\n잔여좌석 날짜: {date_label}\n잔여좌석 시간: {time_label} (한국시간)\n좌석 범위: {'명당' if self.state.seat_selection(chat_id) == 'sweet' else 'A열 제외'}\n최소 좌석: {self.state.min_seats(chat_id)}석\n\n{picker_link}/mode · /day · /date · /time · /seat · /count — 설정\n/language — 한국어 / English\n/desc — 사용 방법 · /stop — 해지\n\n{scope_note}",
                 f"✅ Subscribed to Yongsan IMAX alerts\n\n🎬 Movies: {movie_line}\nAlerts: {mode_label[1]}\nShow days: {'Sat/Sun' if days == 'weekend' else 'Every day'}\nSeat-alert dates: {date_label}\nSeat-alert times: {time_label} (Korea time)\nSeats: {'Sweet spots' if self.state.seat_selection(chat_id) == 'sweet' else 'All except row A'}\nMinimum seats: {self.state.min_seats(chat_id)}\n\n{picker_link}/mode · /day · /date · /time · /seat · /count — Settings\n/language — 한국어 / English\n/desc — Guide · /stop — Unsubscribe\n\n{scope_note}")
-            if self.config.open_only_mode:
+            if self.config.public_open_only:
                 text += choose(lang, "\n⚠️ 현재 신규 오픈 전용 운영 중입니다. 좌석 조회는 중단되어 있습니다.", "\n⚠️ Openings-only operation: seat lookups are disabled.")
             elif mode == "open":
                 text += choose(lang,
@@ -597,7 +597,7 @@ class MovieWatcherMixin:
                 text += choose(lang, "\n⚠️ 조회 또는 발송에 대기/중단 상태가 있습니다. 운영자에게 문의해주세요.", "\n⚠️ Lookups or delivery are paused/delayed. Contact the operator.")
             return text
         if command in {"/help", "/desc", "/description"} and (
-            self.config.multi_movie_enabled or self.config.open_only_mode or lang == "en"
+            self.config.multi_movie_enabled or self.config.public_open_only or lang == "en"
         ):
             # Help is a command index; description is a separate, detailed guide.
             renderer = public_help if command == "/help" else public_guide
@@ -642,7 +642,7 @@ def _public_service_notes(lang, config):
         notes.append(guide)
     if config.doomsday_regular:
         notes.append(regular_opening_note(lang))
-    if config.open_only_mode:
+    if config.public_open_only:
         notes.append(choose(lang,
             "⚠️ 현재 신규 오픈 전용 운영 중입니다. 잔여좌석 조회·알림은 중단되어 있습니다. 기존 '잔여좌석만' 구독자의 신규 오픈 수신 설정: /mode_open",
             "⚠️ Openings-only operation: seat lookups/alerts are disabled. If you selected seats only, use /mode_open to receive opening alerts."))
@@ -674,13 +674,13 @@ def public_help(lang, config):
         ("coffee", "개발자 커피 후원", "Support developer"), ("help", "전체 명령어", "All commands")]
     if not config.multi_movie_enabled or config.all_imax_movies:
         commands = [entry for entry in commands if entry[0] != "movies"]
-    if config.open_only_mode:
+    if config.public_open_only:
         inactive = {"mode_all", "mode_seats", "date", "date_all", "time", "time_all",
                     "seat", "seat_all", "seat_sweet", "count", "count_1", "count_2"}
         commands = [entry for entry in commands if entry[0] not in inactive]
     parts = [choose(lang, "📋 용아맥 봇 전체 명령어", "📋 Yongsan IMAX bot commands"),
              "\n".join(f"/{c} — {choose(lang, k, e)}" for c, k, e in commands)]
-    if config.seat_alert_sweet_only and not config.open_only_mode:
+    if config.seat_alert_sweet_only and not config.public_open_only:
         parts.append(choose(lang,
             "잔여좌석은 새 명당 좌석이 생길 때만 알리며, 신규 오픈에는 좌석 제한이 없습니다.",
             "Seat alerts require newly available sweet spots; opening alerts have no seat restriction."))
@@ -700,7 +700,7 @@ def public_welcome(lang, config):
     parts.append(choose(lang,
         "🔔 신규 구독은 ‘신규 오픈만’으로 시작합니다.",
         "🔔 New subscriptions start with opening alerts only."))
-    if not config.open_only_mode:
+    if not config.public_open_only:
         parts.append(choose(lang,
             "취소표 알림도 받고 싶다면 /mode 에서 ‘신규 오픈 + 잔여좌석’을 선택해주세요.",
             "Want cancellation-seat alerts too? Use /mode and choose openings + seats."))
@@ -712,7 +712,7 @@ def public_welcome(lang, config):
                           "All Yongsan IMAX films are covered automatically. /day — Choose show days")
     elif config.optional_movie_picker:
         settings += "\n" + optional_movie_rule(lang)
-    if not config.open_only_mode:
+    if not config.public_open_only:
         settings += choose(lang,
             "\n/date · /time — 잔여좌석 알림의 날짜·시간 설정\n/seat — 좌석 구역 확인\n/count — 최소 좌석 수 선택",
             "\n/date · /time — Dates and times for seat alerts\n/seat — Check seat scope\n/count — Minimum available seats")
@@ -749,7 +749,7 @@ def public_guide(lang, config):
     default_mode_note = choose(lang,
         "신규 구독은 '신규 오픈만'으로 시작합니다.",
         "New subscriptions default to openings only.")
-    if not config.open_only_mode:
+    if not config.public_open_only:
         default_mode_note += choose(lang,
             " /mode — 취소표 알림도 원할 때 변경",
             " Use /mode to add cancellation-seat alerts.")
@@ -760,13 +760,13 @@ def public_guide(lang, config):
 
     parts.append(choose(lang,
         "🔔 신규 오픈 알림\n처음 발견한 상영 회차를 한 번 알립니다. 매진·좌석 수 미확인 회차도 안내하며, 알림 종류·상영 요일을 적용합니다. 좌석 번호는 조회하지 않습니다.\n/mode — 알림 종류 확인\n/mode_open — 신규 오픈 받기",
-        "🔔 Opening alerts\nEach newly seen showing is announced once, including sold-out or unknown-count showings. Mode and show-day settings apply. Check /mode; use /mode_open to receive openings. Seat numbers are not queried.") if config.open_only_mode else choose(lang,
+        "🔔 Opening alerts\nEach newly seen showing is announced once, including sold-out or unknown-count showings. Mode and show-day settings apply. Check /mode; use /mode_open to receive openings. Seat numbers are not queried.") if config.public_open_only else choose(lang,
         "🔔 두 가지 알림\n• 신규 오픈: 처음 발견한 상영 회차를 한 번 알립니다. 매진이거나 좌석 수를 몰라도 신규 회차이면 안내합니다. 알림 종류·상영 요일을 적용하며 날짜·시간·좌석·최소 좌석 제한은 적용하지 않습니다.\n• 잔여좌석: 조건에 맞는 예매 가능 좌석(취소표 포함)을 알립니다. 명당 알림은 새 명당 좌석이 생길 때만 보냅니다. 같은 자리 유지·감소·명당 밖 변화는 생략하며, 좌석 수가 같아도 새 번호가 나타나면 알립니다. 처음 좌석 위치를 확인한 회차는 한 번 안내할 수 있습니다.\n/mode — 종류 확인·선택: /mode_all 둘 다 · /mode_open 신규만 · /mode_seats 좌석만",
         "🔔 Two alert types\n• Openings: each newly seen showing is announced once, even if sold out or its seat count is unknown. Mode and show-day settings apply; date/time/seat/minimum-count filters do not.\n• Seats: available seats, including cancellations, matching your filters. Sweet-spot alerts require a newly available seat. Unchanged seats, removals and changes outside sweet spots are skipped; a new seat number still alerts at the same count. The first verified seat map may trigger one alert.\n/mode: /mode_all both · /mode_open openings · /mode_seats seats"))
 
     parts.append(choose(lang,
         "📅 상영 요일\n/day_all 모든 요일 · /day_weekend 토·일 상영분. 영화 상영일 기준이며 알림 도착 요일과는 무관합니다.\n/day — 현재 요일 설정 확인\n잔여좌석 날짜·시간·좌석·최소 좌석 설정은 현재 적용되지 않습니다.",
-        "📅 Show weekdays\n/day_all every day · /day_weekend Sat/Sun showings, based on the show day, not the delivery day. Check /day. Seat date/time/scope/minimum-count settings do not apply in openings-only operation.") if config.open_only_mode else choose(lang,
+        "📅 Show weekdays\n/day_all every day · /day_weekend Sat/Sun showings, based on the show day, not the delivery day. Check /day. Seat date/time/scope/minimum-count settings do not apply in openings-only operation.") if config.public_open_only else choose(lang,
         "📅 요일·날짜·시간 설정\n/day_all 모든 요일 · /day_weekend 토·일 상영분. 알림이 도착하는 요일이 아니라 영화 상영일 기준이며 신규·좌석 알림에 모두 적용합니다.\n/day — 현재 요일 설정 확인\n"
         f"/date {date_start} — 입력한 날짜 포함 이후\n/date {date_start} {date_end} — 양 끝 날짜 포함\n"
         "날짜는 하이픈 없이 YYYYMMDD로 입력합니다. 기간이 지나도 자동 해제되지 않습니다. 날짜 제한 해제: /date_all\n"
@@ -783,7 +783,7 @@ def public_guide(lang, config):
         "All subscribers receive sweet-spot seats only. Unverified locations are excluded; /seat_all cannot override this.") if config.seat_alert_sweet_only else choose(lang,
         "/seat_all — A열 제외 전체 · /seat_sweet — 아래 명당만 선택",
         "/seat_all selects all except row A; /seat_sweet selects the zones below.")
-    if not config.open_only_mode:
+    if not config.public_open_only:
         parts.append(choose(lang, "💺 명당과 최소 좌석\n", "💺 Sweet spots and minimum seats\n") + policy + "\n"
             "SweetSpot: J11~34, K11~34, L11~34\nExperienced: H13~32, I13~32\nExtremer: F16~29, G16~29\n" + choose(lang,
             "/seat · /seat_sweet — 구역 확인\n/count_1 — 대상 좌석 1석 이상\n/count_2 — 대상 좌석 2석 이상. 2석이 서로 붙어 있다는 뜻은 아닙니다.\n/count — 현재 최소 좌석 설정 확인\nA열만 남은 경우·0석·이미 시작한 회차는 좌석 알림에서 제외합니다. 명당 설정은 명당이 없으면 제외합니다.",
