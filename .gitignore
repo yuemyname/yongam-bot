@@ -1,4 +1,6 @@
 .env
+format-channel-bots.json
+.format-bots-*
 __pycache__/
 *.py[cod]
 data/

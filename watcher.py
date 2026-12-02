@@ -38,6 +38,7 @@ from cgv_header_probe import run_header_probe_once
 from cgv_wire_trace import WireHeaderTrace
 from cgv_public_matrix import run_matrix_once
 from movie_features import DOOMSDAY_MOVIE_NO, MovieStateMixin, MovieWatcherMixin, localize_alert, public_welcome
+from format_channels import FormatWorker, DedicatedSenders, formats as special_formats
 
 
 APP_NAME = "CGV Telegram Watcher"
@@ -100,6 +101,9 @@ ALERT_SEATS = "seats"
 # central-seat preset.  Keeping a separate category also makes queued Telegram
 # retries respect a later preferred-seat setting change.
 ALERT_SEATS_SWEET = "seats_sweet"
+ALERT_PRIVATE_DUNE = "operator_dune_sweet"
+PRIVATE_DUNE_MOVIE = "30001790"
+PRIVATE_DUNE_START, PRIVATE_DUNE_END = "2026-12-16", "2026-12-22"
 # A seat-change alert CGV's detail response could not classify.  It reaches the
 # seat-alert subscribers who did not ask for verified seat information only.
 ALERT_SEATS_UNCLASSIFIED = "seats_unclassified"
@@ -124,6 +128,7 @@ DELIVERY_CATEGORY_PRIORITIES = {
     "movie_welcome": 5,
     ALERT_SEATS: 10,
     ALERT_SEATS_SWEET: 10,
+    ALERT_PRIVATE_DUNE: 10,
     ALERT_SEATS_UNCLASSIFIED: 10,
     ALERT_NOTICE: 20,
     ALERT_SYSTEM: 20,
@@ -654,6 +659,11 @@ class Config:
     monthly_priority_from: dt.date | None = None
     monthly_pin_movie_no: str = ""
     monthly_follow_movies: tuple[str, ...] = ()
+    monthly_extra_priority_date: dt.date | None = None
+    private_dune_sweet: bool = False
+    format_channel_mode: str = "off"
+    channel_4dx: str = ""
+    channel_screenx: str = ""
 
     @property
     def sitewide_rotation(self) -> bool:
@@ -699,6 +709,13 @@ class Config:
         token = value("TELEGRAM_BOT_TOKEN")
         chat_id = value("TELEGRAM_CHAT_ID")
         opening_channel_id = value("TELEGRAM_OPENING_CHANNEL_ID")
+        format_mode = value("FORMAT_CHANNEL_MODE", "off")
+        fx, sx = value("TELEGRAM_4DX_CHANNEL_ID"), value("TELEGRAM_SCREENX_CHANNEL_ID")
+        if format_mode not in {"off", "dedicated"}:
+            raise ConfigurationError("FORMAT_CHANNEL_MODE: off / dedicated")
+        if format_mode == "dedicated" and (not all(re.fullmatch(r"-100[0-9]+", n) for n in (fx, sx))
+                or len({opening_channel_id, fx, sx}) != 3 or chat_id in {fx, sx}):
+            raise ConfigurationError("특별관 채널 ID는 IMAX 및 운영자 채팅과 달라야 합니다.")
         if opening_channel_id and not re.fullmatch(r"-100[0-9]+", opening_channel_id):
             raise ConfigurationError("TELEGRAM_OPENING_CHANNEL_ID에는 확인한 채널의 숫자 ID(-100…)를 입력하세요.")
         if opening_channel_id and opening_channel_id == chat_id:
@@ -781,6 +798,9 @@ class Config:
         open_only_mode = _parse_bool(
             value("OPEN_ONLY_MODE", "false"), name="OPEN_ONLY_MODE"
         )
+        private_dune = _parse_bool(value("OPERATOR_DUNE_SWEET", "false"), name="OPERATOR_DUNE_SWEET")
+        if private_dune and (not open_only_mode or not re.fullmatch(r"[1-9][0-9]*", chat_id)):
+            raise ConfigurationError("운영자 명당 알림은 신규 오픈 전용 운영과 개인 채팅 ID가 필요합니다.")
         header_probe_id = value("CGV_HEADER_PROBE_REQUEST_ID")
         if open_only_mode and header_probe_id and value("CGV_HEADER_PROBE_SEAT_URL"):
             raise ConfigurationError("신규 오픈 전용 모드에서는 좌석 API 진단을 실행할 수 없습니다.")
@@ -822,6 +842,8 @@ class Config:
             cgv_public_matrix_base_date=matrix_base_date,
             cgv_public_matrix_compare_date=matrix_compare_date,
             open_only_mode=open_only_mode,
+            private_dune_sweet=private_dune,
+            format_channel_mode=format_mode, channel_4dx=fx, channel_screenx=sx,
             telegram_bot_token=token,
             telegram_chat_id=chat_id,
             opening_channel_id=opening_channel_id,
@@ -945,6 +967,8 @@ class Config:
                                    if (pin := value("MONTHLY_PRIORITY_DATE")) else None),
             monthly_priority_from=(_parse_date(first, name="MONTHLY_PRIORITY_FROM")
                                    if (first := value("MONTHLY_PRIORITY_FROM")) else None),
+            monthly_extra_priority_date=(_parse_date(fixed, name="MONTHLY_EXTRA_PRIORITY_DATE")
+                                         if (fixed := value("MONTHLY_EXTRA_PRIORITY_DATE")) else None),
             booking_close_margin_minutes=_parse_int(
                 value("BOOKING_CLOSE_MARGIN_MINUTES", "0"),
                 name="BOOKING_CLOSE_MARGIN_MINUTES",
@@ -2625,6 +2649,7 @@ class StateStore(MovieStateMixin):
         reply_markup: dict | None = None,
         explicit_movie_only: bool = False,
         doomsday_debut: bool = False,
+        private_seats: tuple[str, Sequence[str]] | None = None,
     ) -> bool:
         """Persist one Telegram delivery without duplicating the outbox."""
 
@@ -2660,6 +2685,9 @@ class StateStore(MovieStateMixin):
                 bucket[key]["explicit_movie_only"] = True
             if doomsday_debut:
                 bucket[key]["doomsday_debut"] = True
+            if category == ALERT_PRIVATE_DUNE and private_seats:
+                bucket[key]["private_show_key"] = private_seats[0]
+                bucket[key]["private_seats"] = list(private_seats[1])
             if retry_at and retry_at > now:
                 bucket[key]["expires_at"] = expires_at.isoformat()
             return True
@@ -2823,6 +2851,9 @@ class StateStore(MovieStateMixin):
                         "reply_markup": copy.deepcopy(raw.get("reply_markup")) if isinstance(raw.get("reply_markup"), dict) else None,
                     }
                     show_date = raw.get("show_date")
+                    if category == ALERT_PRIVATE_DUNE:
+                        copied["private_show_key"] = raw.get("private_show_key")
+                        copied["private_seats"] = raw.get("private_seats")
                     if raw.get("explicit_movie_only") is True:
                         copied["explicit_movie_only"] = True
                     if raw.get("doomsday_debut") is True:
@@ -3681,6 +3712,8 @@ class Watcher(MovieWatcherMixin):
         self._delivery_stop_event = threading.Event()
         self._delivery_wake_event = threading.Event()
         self._delivery_thread: threading.Thread | None = None
+        self._format_worker: FormatWorker | None = None
+        self._format_senders = None
         # Cycle 0 always sweeps the full window; a cursor scan runs in between.
         self._cycle_index = 0
         # Only the CGV polling thread owns these. Pending jobs keep their FIFO
@@ -4056,6 +4089,49 @@ class Watcher(MovieWatcherMixin):
         worker = self._delivery_thread
         return worker is not None and worker.is_alive()
 
+    def _format_shows(self, day, rows):
+        cutoff = self.config.local_now() + dt.timedelta(minutes=self.config.booking_close_margin_minutes)
+        for row in rows:
+            if str(row.get("siteNo")) != "0013" or str(row.get("scnYmd")) != day.strftime("%Y%m%d"):
+                continue
+            kinds = special_formats(row)
+            if not kinds:
+                continue
+            s = BookingSession(day.isoformat(), _normalize_time(row.get("scnsrtTm")),
+                screen_name=str(row.get("scnsNm") or row.get("expoScnsNm") or ""),
+                screen_no=str(row.get("scnsNo") or ""), movie_no=str(row.get("movNo") or ""),
+                movie_label=str(row.get("movNm") or ""), format_name="/".join(kinds),
+                remaining_seats=_nonnegative_int(row.get("frSeatCnt")), total_seats=_nonnegative_int(row.get("stcnt")))
+            starts = s.start_datetime(self.config.timezone_name)
+            if not s.movie_no.isdigit() or not s.movie_label or starts is None or starts <= cutoff:
+                continue
+            for kind in kinds:
+                yield kind, s
+
+    def _format_messages(self, kind, sessions):
+        for text, chunk in message_chunks(sorted(sessions), self.config):
+            # Replace only the title; do not inherit IMAX/Doomsday-specific badges.
+            yield (f"🎟️ 용산 {kind} 예매 오픈\n" + text.partition("\n")[2],
+                   min(s.start_datetime(self.config.timezone_name).timestamp() for s in chunk))
+
+    def _send_format_post(self, kind, body, attempts):
+        target = {"4DX": self.config.channel_4dx, "SCREENX": self.config.channel_screenx}[kind]
+        client = self._format_senders.clients.get(kind)
+        if client is None:
+            return False, 3, False
+        try:
+            client.send_message(body, chat_id=target)
+        except TelegramDeferred as exc:
+            return False, max(1, (exc.retry_at - dt.datetime.now(dt.timezone.utc)).total_seconds()), False
+        except TelegramError as exc:
+            if exc.rate_limited:
+                delay = (exc.retry_after_seconds or TELEGRAM_FLOOD_WAIT_FALLBACK_SECONDS) + TELEGRAM_FLOOD_WAIT_MARGIN_SECONDS
+            else:
+                delay = min(300, 5 * 2**min(attempts, 6))
+            self.logger.warning("특별관 게시 실패: %s HTTP %s, %d초 대기", kind, exc.status_code or "-", delay)
+            return False, delay, exc.rate_limited
+        return True, 3.2, False  # one channel post, never fan out to subscribers
+
     def start_delivery_worker(self) -> None:
         """Start the persistent outbox sender used by the long-running bot."""
 
@@ -4069,6 +4145,17 @@ class Watcher(MovieWatcherMixin):
             daemon=True,
         )
         self._delivery_thread.start()
+        if self.config.format_channel_mode != "off" and self.config.site_no == "0013" and self.config.multi_movie_enabled:
+            mode = self.config.format_channel_mode
+            self._format_senders = DedicatedSenders(self.config.project_dir / "format-channel-bots.json",
+                self.config.telegram_bot_token.split(":")[0],
+                {"4DX": self.config.channel_4dx, "SCREENX": self.config.channel_screenx},
+                lambda token: TelegramClient(token, "", timeout=8), self.logger)
+            self._format_worker = FormatWorker(self.config.state_file.parent / "format-openings.sqlite3",
+                self.config.target_range()[1].isoformat(), self._format_shows, self._format_messages,
+                self._send_format_post, self.logger, active=self._format_senders.refresh)
+            self._format_worker.thread.start()
+            self.logger.info("용산 4DX·SCREENX 특별관 감시 시작: %s, CGV 추가 요청 없음", mode)
         self.logger.info(
             "Telegram 영속 발송 대기열 시작: 신규 오픈 최우선, "
             "최대 초당 %d건, 운영자 우선 전송 후 나머지 수신자 시작 순번 순환",
@@ -4076,7 +4163,10 @@ class Watcher(MovieWatcherMixin):
         )
 
     def stop_delivery_worker(self, *, timeout: float | None = None) -> None:
-        """Stop sending; unsent records stay on disk for the next process."""
+        """Drain the auxiliary schedule observations, then stop the primary sender."""
+        if self._format_worker:
+            self._format_worker.close()
+            self._format_worker = None
 
         worker = self._delivery_thread
         if worker is None:
@@ -4277,7 +4367,10 @@ class Watcher(MovieWatcherMixin):
     def _plan_continuous_openings(self, window, *, cycle_core=None) -> ScanPlan:
         targets = self.config.opening_targets()
         def plan(phase, core, extra=(), *, neighbors=(), gaps=()):
-            priority = tuple(dict.fromkeys(day for day in (*core, *extra) if day in window))
+            # One fixed screening date, after both movie frontiers. It still uses the
+            # ordinary per-minute time budget and expires when it leaves the window.
+            order = (*core, self.config.monthly_extra_priority_date, *extra)
+            priority = tuple(dict.fromkeys(day for day in order if day in window))
             page = self.state.least_recent_schedule_dates([day for day in window if day not in priority])
             return ScanPlan(priority + page, full_scan=False, window_end=window[-1],
                             priority_dates=priority, monthly_rotation=page, opening_phase=phase,
@@ -4787,6 +4880,8 @@ class Watcher(MovieWatcherMixin):
         not a subscription at all.
         """
 
+        if category == ALERT_PRIVATE_DUNE:
+            return 0, 0, 0  # This category is never a broadcast.
         if self.config.open_only_mode and category in {
             ALERT_SEATS, ALERT_SEATS_SWEET, ALERT_SEATS_UNCLASSIFIED,
         }:
@@ -4923,6 +5018,84 @@ class Watcher(MovieWatcherMixin):
             record["chat_id"], ALERT_OPEN, record.get("movie_no") or self.config.movie_no, record.get("show_date"),
             explicit_movie_only=record.get("explicit_movie_only"), doomsday_debut=record.get("doomsday_debut"))
 
+    def _private_dune_scope(self, recipient, movie, day, clock):
+        return (self.config.private_dune_sweet and self.config.open_only_mode
+                and self.config.site_no == "0013" and movie == PRIVATE_DUNE_MOVIE
+                and isinstance(recipient, str) and re.fullmatch(r"[1-9][0-9]*", recipient)
+                and recipient == self.config.telegram_chat_id and recipient != self.config.opening_channel_id
+                and isinstance(day, str) and PRIVATE_DUNE_START <= day <= PRIVATE_DUNE_END
+                and re.fullmatch(r"(?:19|2[0-9]|3[0-9]|4[0-7]):[0-5][0-9]", str(clock)))
+
+    @staticmethod
+    def _private_dune_fresh(record, now):
+        try:
+            age = now - dt.datetime.fromisoformat(record["queued_at"])
+            return dt.timedelta(0) <= age < dt.timedelta(minutes=2)
+        except (KeyError, TypeError, ValueError):
+            return False
+
+    def _observe_private_dune(self, payload, sessions):
+        """Use only seat identities actually supplied on this showing; never make a seat request."""
+        if self.dry_run or not self.config.private_dune_sweet or not isinstance(payload, dict):
+            return
+        recipient = self.config.telegram_chat_id
+        eligible = {(s.date.replace("-", ""), s.start_time, s.screen_sequence): s for s in sessions
+                    if s.screen_no == "018" and s.screen_sequence and not s.regular_room
+                    and self._private_dune_scope(recipient, s.movie_no, s.date, s.start_time)}
+        if not eligible:
+            return
+        rows = payload.get("data")
+        if not isinstance(rows, list):
+            return
+        verified = unknown = 0
+        changed = queued = False
+        with self.state._lock:
+            history = self.state.data.setdefault("operator_dune_sweet_baselines", {})
+            for row in rows:
+                if (not isinstance(row, dict) or row.get("siteNo") != "0013"
+                        or row.get("scnsNo") != "018" or str(row.get("movNo")) != PRIVATE_DUNE_MOVIE):
+                    continue
+                s = eligible.get((str(row.get("scnYmd")), _normalize_time(row.get("scnsrtTm")), str(row.get("scnSseq"))))
+                if s is None or s.remaining_seats is None or s.remaining_seats != _nonnegative_int(row.get("frSeatCnt")):
+                    continue
+                key = f"{s.date}:{s.start_time}:{s.screen_sequence}"
+                if s.remaining_seats == 0:
+                    labels = []
+                else:
+                    # Never borrow another showing's map or infer numbers from the count.
+                    seats = row.get("seats", row.get("seatList"))
+                    if not isinstance(seats, list) or not seats or not all(isinstance(v, dict)
+                            and v.get("seatLocNo") and v.get("seatStusCd") and
+                            str(v.get("seatSaleYn", "")).upper() in {"Y", "N"} for v in seats):
+                        unknown += 1
+                        continue
+                    sweet = _sweet_seat_snapshot(extract_seat_snapshot(seats, scheduled_remaining=s.remaining_seats))
+                    if sweet is None:
+                        unknown += 1
+                        continue
+                    verified += 1
+                    labels = [r + n for r, n in sweet.available_seats]
+                previous = history.get(key)
+                if labels == previous:
+                    continue
+                history[key] = labels
+                changed = True
+                if not isinstance(previous, list):  # silent initial baseline
+                    continue
+                added = [seat for seat in labels if seat not in previous]
+                if not added:
+                    continue
+                heading = ("Dune 3 IMAX · Newly available preferred seats" if self.state.language(recipient) == "en"
+                           else "듄 3 용산 IMAX · 새로 풀린 명당 좌석")
+                text = f"💺 {heading}\n{s.date} {s.start_time}\n{', '.join(added)}\n{booking_url_for_session(s, self.config)}"
+                queued |= self.state.queue_pending_delivery(recipient, text, ALERT_PRIVATE_DUNE,
+                    movie_no=s.movie_no, show_date=s.date, show_time=s.start_time, private_seats=(key, added))
+            if changed:
+                self.state.save()  # seat identities and private delivery commit together
+        if queued:
+            self._delivery_wake_event.set()
+        self.logger.info("운영자 듄 3 저녁 명당: 좌석표 확인 %d회차, 번호 미제공·불완전 %d회차", verified, unknown)
+
     def _retry_pending_deliveries(
         self,
         pending: Sequence[tuple[str, Mapping[str, Any]]] | None = None,
@@ -4981,6 +5154,16 @@ class Watcher(MovieWatcherMixin):
                     continue
             elif category == ALERT_REPLY:
                 pass
+            elif category == ALERT_PRIVATE_DUNE:
+                # Apply the same allowlist to restored/queued records; never fall back to subscribers.
+                with self.state._lock:
+                    latest = self.state.data.get("operator_dune_sweet_baselines", {}).get(str(record.get("private_show_key")), ())
+                seats = record.get("private_seats")
+                if (not self._private_dune_scope(chat_id, record.get("movie_no"), record.get("show_date"), record.get("show_time"))
+                        or not isinstance(seats, list) or not seats or not all(s in latest for s in seats)
+                        or not self._private_dune_fresh(record, now)):
+                    changed = self.state.remove_pending_delivery(key) or changed
+                    continue
             elif category in MOVIE_SELECTION_DELIVERIES:
                 if (not self.state.is_subscribed(chat_id) or (category == "movie_summary"
                         and record.get("movie_no") not in self.state.selected_movies(chat_id))):
@@ -6372,6 +6555,10 @@ class Watcher(MovieWatcherMixin):
                     else:
                         self._alert_for_sessions(existing_sessions, tally)
             self._flush_state(tally)
+            if self.config.private_dune_sweet:
+                self._observe_private_dune(payload, sessions)
+            if self._format_worker and isinstance(payload, dict) and isinstance(payload.get("data"), list):
+                self._format_worker.submit(show_date, payload["data"])
 
     def _skip_seat_audience(self, key: str, tally: "_CycleTally") -> None:
         tally.no_seat_audience.add(key)
@@ -7076,6 +7263,8 @@ class Watcher(MovieWatcherMixin):
             if plan.opening_phase:
                 self.logger.info("영화별 다음 상영일 먼저 조회: %s",
                                  " → ".join(map(str, plan.core_dates)) or "감시 범위 내 대상 없음")
+            if self.config.monthly_extra_priority_date in plan.priority_dates:
+                self.logger.info("고정 상영일 포함 우선 조회 순서: %s", " → ".join(map(str, plan.priority_dates)))
             dates, plan = self._scan_until_next_pin(plan, errors, tally, cycle_started + self.config.poll_interval_seconds)
             if plan.opening_phase:
                 phase = {"independent": "영화별 독립 감시", "neighbors": "첫 오픈 주변 날짜", "next": "영화별 다음 날·빈 날짜"}
