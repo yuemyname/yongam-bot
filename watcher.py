@@ -4904,9 +4904,9 @@ class Watcher(MovieWatcherMixin):
         movie = sessions[0].movie_no or self.config.movie_no
         day = sessions[0].date
         channel = self.config.opening_channel_id
-        explicit = bool(sessions[0].regular_room)
+        standard_room = bool(sessions[0].regular_room)  # message_chunks separates IMAX and standard rooms
         is_doomsday = self.config.doomsday_regular and movie == DOOMSDAY_MOVIE_NO
-        if not channel and not explicit and not is_doomsday:
+        if not channel and not standard_room and not is_doomsday:
             result = self._broadcast_message(text, category=ALERT_OPEN, show_date=day, movie_no=movie)
             for session in sessions:
                 self.state.mark_notified(session.notification_key(
@@ -4919,18 +4919,18 @@ class Watcher(MovieWatcherMixin):
             debut = is_doomsday and not self.state.data["yongsan_doomsday_debut_handled"]
             recipients = tuple(c for c in self.state.subscriber_ids()
                                if c != channel and self.state.wants_show_alert(
-                                   c, ALERT_OPEN, movie, day, explicit_movie_only=explicit, doomsday_debut=debut))
+                                   c, ALERT_OPEN, movie, day, explicit_movie_only=standard_room, doomsday_debut=debut))
             if debut:
                 self.state.data["yongsan_doomsday_debut_handled"] = True
             for session in sessions:
                 self.state.mark_notified(session.notification_key(
                     site_no=self.config.site_no, movie_no=self.config.movie_no), session)
-            publish_to_channel = bool(channel and not self.config.public_channels_paused)
+            publish_to_channel = bool(channel and not standard_room and not self.config.public_channels_paused)
             if publish_to_channel:
                 self.state.queue_pending_delivery(channel, text, ALERT_CHANNEL_OPEN, show_date=day, movie_no=movie)
             added = self.state.queue_broadcast_deliveries(recipients, text, ALERT_OPEN,
                 show_date=day, movie_no=movie, priority_recipient=str(self.config.telegram_chat_id).strip(),
-                explicit_movie_only=explicit, doomsday_debut=debut)
+                explicit_movie_only=standard_room, doomsday_debut=debut)
             if not added:  # no new personal copies → queue_broadcast_deliveries did not save
                 self.state.save()
         if debut:
@@ -5232,7 +5232,10 @@ class Watcher(MovieWatcherMixin):
             # ALERT_SYSTEM has no subscribers by design — it is addressed to
             # the operator — so ask the same source the original send used.
             if category == ALERT_CHANNEL_OPEN:
-                if chat_id != self.config.opening_channel_id or self.config.public_channels_paused:
+                # Older releases queued the Korean rendering without structured room metadata.
+                old_standard_post = (record.get("movie_no") == DOOMSDAY_MOVIE_NO
+                                     and record["text"].partition("\n")[0] == "🎟️ CGV 예매 오픈 감지 [일반관]")
+                if old_standard_post or chat_id != self.config.opening_channel_id or self.config.public_channels_paused:
                     changed = self.state.remove_pending_delivery(key) or changed
                     continue
             elif category == ALERT_OPEN:
@@ -7834,9 +7837,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif config.optional_movie_picker:
         logger.info("영화 선택: /movies 전체 영화·개별 선택·수신 안 함 활성, 기본값은 전체 IMAX. 극장 일정 조회 순서는 유지")
         if config.doomsday_regular:
-            logger.info("둠스데이 최초 오픈 알림: %s (수신 안 함 제외 1회). 이후 일반관은 전체 영화 또는 둠스데이 선택자, 채널 게시 %s",
-                        "이미 처리" if watcher.state.data["yongsan_doomsday_debut_handled"] else "대기",
-                        "활성" if config.opening_channel_id else "비활성")
+            logger.info("둠스데이 최초 오픈 알림: %s. 이후 일반관은 전체 영화 또는 둠스데이 선택자에게만 발송. 용아맥 채널은 IMAX 회차만 게시",
+                        "이미 처리" if watcher.state.data["yongsan_doomsday_debut_handled"] else "대기")
     elif config.multi_movie_enabled:
         logger.info("다중 영화 운영: 극장별 일정 조회, IMAX만 추출, /movies 영화 선택 활성화 (최초 목록 %s)",
                     "완료" if watcher.state.movie_catalog_ready() else "수집 중")

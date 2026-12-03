@@ -83,11 +83,14 @@ class OpeningChannelTests(unittest.TestCase):
         self.assertEqual({s.regular_room for s in rooms}, {"", "001", "002"})
         self.assertEqual(len(rooms), 3)
         self.assertTrue(all(s.movie_no == DOOMSDAY_MOVIE_NO for s in rooms))
+        self.s.add_subscriber("11", initial_movies=[DOOMSDAY_MOVIE_NO], initial_alert_mode="open")
         self.alert(*rooms)
         posts = [r["text"] for _,r in self.s.pending_deliveries() if r["category"] == ALERT_CHANNEL_OPEN]
-        self.assertEqual(len(posts), 2)
-        standard = next(p for p in posts if "[일반관]" in p)
-        self.assertIn("[IMAX]", next(p for p in posts if p != standard))
+        self.assertEqual(len(posts), 1)
+        self.assertIn("[IMAX]", posts[0])
+        self.assertNotIn("[LASER]", posts[0])
+        standard = next(r["text"] for _, r in self.s.pending_deliveries()
+                        if r["chat_id"] == "11" and "[일반관]" in r["text"])
         self.assertEqual(standard.count("14:30"), 2)
         self.assertIn("1관 [LASER]", standard)
         self.assertIn("2관 [LASER]", standard)
@@ -100,7 +103,7 @@ class OpeningChannelTests(unittest.TestCase):
         self.alert(*reversed(rooms))
         self.assertEqual(self.s.pending_delivery_count(), count)
 
-    def test_standard_channel_first_explicit_followers_only_and_recheck_after_unfollow(self):
+    def test_standard_personal_only_and_recheck_after_unfollow(self):
         # After an earlier debut, the ordinary explicit-follower policy resumes.
         standard = next(s for s in self.doomsday_rooms() if s.regular_room)
         self.alert(dataclasses.replace(standard, date="2026-12-15"))
@@ -114,13 +117,11 @@ class OpeningChannelTests(unittest.TestCase):
         self.s.set_show_day_selection("13","weekend")  # 12/16 is a Wednesday
         self.s.add_subscriber("15", initial_movies=[DOOMSDAY_MOVIE_NO], initial_alert_mode="seats")
         self.alert(*[s for s in self.doomsday_rooms() if s.regular_room])
-        self.assertEqual({r["chat_id"] for _,r in self.s.pending_deliveries()}, {self.channel,"11","14"})
+        self.assertEqual({r["chat_id"] for _,r in self.s.pending_deliveries()}, {"11","14"})
         self.boot()
-        self.step()
-        self.assertEqual(self.targets(), [self.channel])
         self.s.select_movie("14", DOOMSDAY_MOVIE_NO, False)
         self.step()
-        self.assertEqual(self.targets(), [self.channel,"11"])
+        self.assertEqual(self.targets(), ["11"])
         self.assertFalse(self.s.pending_deliveries())
 
     def test_standard_debut_survives_restart_and_movie_changes_but_respects_opt_out(self):
@@ -142,13 +143,12 @@ class OpeningChannelTests(unittest.TestCase):
         self.boot()
         self.alert(*rooms)
         self.step()
-        self.assertEqual(self.targets(), [self.channel])
         self.step()
-        self.assertCountEqual(self.targets(), [self.channel, self.cfg.telegram_chat_id, "11", "12", "13"])
+        self.assertCountEqual(self.targets(), [self.cfg.telegram_chat_id, "11", "12", "13"])
         self.assertEqual(self.s.selected_movies("12"), (self.film,))
         self.s.add_subscriber("18", initial_movies=[], initial_alert_mode="open")
         self.alert(dataclasses.replace(rooms[0], date="2026-12-17"))
-        self.assertEqual([r["chat_id"] for _, r in self.s.pending_deliveries()], [self.channel])
+        self.assertFalse(self.s.pending_deliveries())
 
     def test_imax_debut_when_both_formats_arrive_only_one_movie_selection_exception(self):
         rooms = self.doomsday_rooms()
@@ -158,7 +158,9 @@ class OpeningChannelTests(unittest.TestCase):
         self.assertFalse(any(r.get("doomsday_debut") for _,r in self.s.pending_deliveries()))
         self.alert(imax, *rooms[:2])
         copies = [r for _,r in self.s.pending_deliveries() if r.get("movie_no") == DOOMSDAY_MOVIE_NO]
-        self.assertEqual(sum(r["chat_id"] == self.channel for r in copies), 2)
+        channel_posts = [r["text"] for r in copies if r["chat_id"] == self.channel]
+        self.assertEqual(len(channel_posts), 1)
+        self.assertIn("[IMAX]", channel_posts[0])
         self.assertEqual([("[IMAX]" in r["text"], r.get("doomsday_debut")) for r in copies if r["chat_id"] == "11"],
                          [(True, True)])
         self.s.prune_expired(dt.date(2026,12,30))
@@ -170,7 +172,7 @@ class OpeningChannelTests(unittest.TestCase):
         self.assertFalse(any(r.get("doomsday_debut") for r in later))
 
     def test_legacy_history_does_not_replay_a_debut(self):
-        first = self.doomsday_rooms()[0]
+        first = next(s for s in self.doomsday_rooms() if s.regular_room)
         self.s.add_subscriber("11", initial_movies=[self.film], initial_alert_mode="open")
         del self.s.data["yongsan_doomsday_debut_handled"]
         self.s.mark_notified(first.notification_key(site_no=self.cfg.site_no,movie_no=self.cfg.movie_no), first)
@@ -178,7 +180,7 @@ class OpeningChannelTests(unittest.TestCase):
         self.boot()
         self.alert(dataclasses.replace(first, date="2026-12-17"))
         self.assertTrue(self.s.data["yongsan_doomsday_debut_handled"])
-        self.assertEqual([r["chat_id"] for _,r in self.s.pending_deliveries()], [self.channel])
+        self.assertFalse(self.s.pending_deliveries())
 
     def test_scope_mute_cancels_debut_even_if_unmuted_before_send_and_all_follows_later_standard(self):
         standard = next(s for s in self.doomsday_rooms() if s.regular_room)
@@ -190,18 +192,18 @@ class OpeningChannelTests(unittest.TestCase):
         self.alert(standard)
         def queued():
             return {r["chat_id"] for _,r in self.s.pending_deliveries() if r["category"] in {"open",ALERT_CHANNEL_OPEN}}
-        self.assertEqual(queued(), {self.channel,self.cfg.telegram_chat_id,"11","13"})
+        self.assertEqual(queued(), {self.cfg.telegram_chat_id,"11","13"})
         self.s.queue_pending_delivery("11","status reply","reply")
         self.s.set_movie_scope("11","none")
         self.assertTrue(any(r["category"]=="reply" for _,r in self.s.pending_deliveries()))
         self.s.set_movie_scope("11","all")
         self.s.save()
         self.boot()
-        self.assertEqual(queued(), {self.channel,self.cfg.telegram_chat_id,"13"})
+        self.assertEqual(queued(), {self.cfg.telegram_chat_id,"13"})
         while self.s.pending_deliveries():
             self.step()
         self.alert(dataclasses.replace(standard, date="2026-12-17"))
-        self.assertEqual(queued(), {self.channel,"11"})
+        self.assertEqual(queued(), {"11"})
         self.assertEqual(self.s.subscriber_breakdown()["movie_scopes"], {"default":2,"all":2,"none":1})
         self.assertIn("수신 안 함 — 1명", self.w._subscriber_stats_message(include_subscribers=False))
         self.s.set_alert_mode("11","seats")
@@ -312,3 +314,21 @@ class OpeningChannelTests(unittest.TestCase):
         self.step()
         self.assertEqual(self.targets(),[self.cfg.telegram_chat_id])
         self.assertFalse(self.s.pending_deliveries())
+
+    def test_restored_old_doomsday_standard_channel_post_is_never_sent(self):
+        rooms = self.doomsday_rooms()
+        self.s.add_subscriber("11", initial_movies=[DOOMSDAY_MOVIE_NO], initial_alert_mode="open")
+        self.alert(*rooms)
+        standard = next(r["text"] for _, r in self.s.pending_deliveries()
+                        if r["chat_id"] == "11" and "[일반관]" in r["text"])
+        self.s.queue_pending_delivery(self.channel, standard, ALERT_CHANNEL_OPEN,
+                                      show_date=rooms[0].date, movie_no=DOOMSDAY_MOVIE_NO)
+        self.s.save()
+        self.boot()
+        for _ in range(6):
+            self.step()
+        self.assertFalse(self.s.pending_deliveries())
+        sends = self.w.telegram.send_message.call_args_list
+        self.assertFalse(any(c.kwargs["chat_id"] == self.channel and c.args[0] == standard for c in sends))
+        self.assertTrue(any(c.kwargs["chat_id"] == self.channel and "[IMAX]" in c.args[0] for c in sends))
+        self.assertTrue(any(c.kwargs["chat_id"] == "11" and c.args[0] == standard for c in sends))
