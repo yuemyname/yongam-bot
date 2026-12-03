@@ -147,12 +147,15 @@ class OpenOnlyTests(unittest.TestCase):
         self.assertEqual(self.watcher.telegram.send_message.call_count, 1)
         self.watcher.cgv.fetch_seat_snapshot.assert_not_called()
 
-    def test_schedule_failure_does_not_mark_open_as_notified(self):
+    def test_block_keeps_date_unseen_until_success_then_baselines_it(self):
         self.watcher.cgv.fetch_date.side_effect = FetchError("HTTP 403")
         self.watcher.run_cycle()
         self.watcher.cgv.fetch_seat_snapshot.assert_not_called()
+        self.assertFalse(self.watcher.state.data["notified"])
         self.watcher = self.restart()
-        self.assertEqual(self.watcher.run_cycle().new_sessions, 1)
+        self.assertEqual(self.watcher.run_cycle().new_sessions, 0)
+        self.assertTrue(self.watcher.state.data["notified"])
+        self.watcher.telegram.send_message.assert_not_called()
 
     def test_existing_modes_and_day_filters_are_respected(self):
         state = self.watcher.state

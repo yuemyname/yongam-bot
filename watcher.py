@@ -2101,6 +2101,11 @@ class StateStore(MovieStateMixin):
                 raise RuntimeError(f"재전송 상태 파일 형식이 올바르지 않습니다: {self.path}")
             if not isinstance(loaded.get("cgv_recovery", {}), dict):
                 raise RuntimeError(f"CGV 재확인 상태 파일 형식이 올바르지 않습니다: {self.path}")
+            pending = loaded.get("opening_gap_pending", [])
+            if pending != "on_resume" and not (isinstance(pending, list) and all(
+                isinstance(value, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}", value) for value in pending
+            )):
+                raise RuntimeError("오픈 알림 복구 상태 형식이 올바르지 않습니다.")
             if not isinstance(loaded.get("seat_api_backoff", {}), dict):
                 raise RuntimeError(f"좌석 API 대기 상태 파일 형식이 올바르지 않습니다: {self.path}")
             if not isinstance(loaded.get("telegram_send_backoff", {}), dict):
@@ -2196,10 +2201,10 @@ class StateStore(MovieStateMixin):
             record["next_attempt_at"] = retry_at.isoformat()
             return True
 
-    def mark_notified(self, key: str, session: BookingSession) -> None:
+    def mark_notified(self, key: str, session: BookingSession, *, recovery_snapshot=False) -> None:
         with self._lock:
             self.data["notified"][key] = {
-                "notified_at": dt.datetime.now(dt.timezone.utc).isoformat(),
+                ("recovery_observed_at" if recovery_snapshot else "notified_at"): dt.datetime.now(dt.timezone.utc).isoformat(),
                 "date": session.date,
                 "start_time": session.start_time,
                 "screen_name": session.screen_name,
@@ -3762,6 +3767,7 @@ class Watcher(MovieWatcherMixin):
         self._recent_senders: dict[str, str] = {}
         self._refused_reported_at: dict[str, list[dt.datetime]] = {}
         self._recovery_payloads: dict[dt.date, Any] = {}
+        self._last_schedule_success: dt.datetime | None = None
         self._header_probe_checked = False
         self.state.load()
         self.state.configure_movies(config.movie_no, config.movie_label)
@@ -3852,6 +3858,53 @@ class Watcher(MovieWatcherMixin):
         self.state.set_cgv_recovery(record)
         if not self.dry_run:
             self.state.save()
+
+    def _arm_opening_baseline(self, reason: str) -> None:
+        """An actual schedule interruption invalidates the comparison for every day."""
+        if self.dry_run:
+            return
+        with self.state._lock:
+            if self.state.data.get("opening_gap_pending") == "on_resume":
+                return
+            self.state.data["opening_gap_pending"] = "on_resume"
+            self.state.save()
+        self.logger.info("오픈 알림 복구 대기: %s. 날짜별 첫 성공 조회는 기록만 합니다.", reason)
+
+    def _baseline_after_gap(self, day: dt.date, sessions: Sequence[BookingSession],
+                            closed_sessions: Sequence[BookingSession]) -> set[BookingSession] | None:
+        """Consume a date only on a successful response; commit its keys before unmuting it."""
+        if self.dry_run:
+            return None
+        now = self.config.local_now()
+        if self._last_schedule_success and (now - self._last_schedule_success).total_seconds() > max(
+            300, 3 * self.config.poll_interval_seconds
+        ):
+            self._arm_opening_baseline("시간표 응답 장기 공백")
+        self._last_schedule_success = now
+        with self.state._lock:
+            pending = self.state.data.get("opening_gap_pending", [])
+            key = day.isoformat()
+            if pending == "on_resume":
+                pending = sorted({key, *(d.isoformat() for d in self.config.target_dates(
+                    today=now.date(), frontier=self.state.frontier_date))})
+            if key not in pending:
+                return None
+            fresh = set()
+            for s in itertools.chain(sessions, closed_sessions):
+                show_key = s.notification_key(site_no=self.config.site_no, movie_no=self.config.movie_no)
+                if not self.state.was_notified(show_key):
+                    self.state.mark_notified(show_key, s, recovery_snapshot=True)
+                    fresh.add(s)
+                if self.config.doomsday_regular and s.movie_no == DOOMSDAY_MOVIE_NO:
+                    self.state.data["yongsan_doomsday_debut_handled"] = True
+            # Cache and movie discovery suppression must be durable with the
+            # consumed date, including a valid empty schedule.
+            if self.config.multi_movie_enabled:
+                self._observe_movies(day, sessions, quiet=True)
+            self.state.data["opening_gap_pending"] = [d for d in pending if d != key and d >= now.date().isoformat()]
+            self.state.save()
+        self.logger.info("복구 기준 저장: %s, 미관측 %d회차 소급 발송 없음", key, len(fresh))
+        return fresh
 
     def _seat_lookup_paused(self) -> bool:
         record = self.state.seat_api_backoff()
@@ -3981,6 +4034,7 @@ class Watcher(MovieWatcherMixin):
                 f"{self.config.poll_interval_seconds}초 간격으로 계속 조회합니다."
             )
         previous_reason = record.get("reason", "")
+        self._arm_opening_baseline("운영자 조회 재개")
         record.update(
             status=CGV_RECOVERY_STATUS_RESUMED,
             resumed_from=status,
@@ -4058,6 +4112,7 @@ class Watcher(MovieWatcherMixin):
         record = self.state.cgv_recovery()
         if not record or record.get("status") in CGV_RECOVERY_SCANNING_STATUSES:
             return False
+        self._arm_opening_baseline("CGV 조회 중단")
         status = record.get("status")
         if status == "halted":
             self._announce_cgv_recovery()
@@ -4109,8 +4164,7 @@ class Watcher(MovieWatcherMixin):
             finished_at=self.config.local_now().isoformat(),
         )
         self._save_cgv_recovery(record)
-        # Process a successful probe in the normal alert pipeline without
-        # refetching or marking newly opened showings as already notified.
+        # Reuse the successful probe as the first quiet snapshot for its day.
         self._recovery_payloads[show_date] = payload
         self._announce_cgv_recovery()
         return False
@@ -6477,6 +6531,7 @@ class Watcher(MovieWatcherMixin):
                 if "HTTP 429" in message:
                     # The guard at the top of the next iteration is what counts
                     # the skipped dates; adding them here too would double them.
+                    self._arm_opening_baseline("일정 HTTP 429")
                     tally.rate_limited = True
                     tally.rate_limited_requests += 1
                     if self.config.continuous_opening_scan:
@@ -6489,6 +6544,7 @@ class Watcher(MovieWatcherMixin):
                 elif "HTTP 403" in message:
                     # Stop this cycle after a forbidden response, then let the
                     # main loop retry after the configured polling interval.
+                    self._arm_opening_baseline("일정 HTTP 403")
                     tally.rate_limited = True
                     tally.forbidden_requests += 1
                     if self.config.continuous_opening_scan:
@@ -6527,6 +6583,8 @@ class Watcher(MovieWatcherMixin):
             sessions, closed_sessions = self._split_closed_sessions(
                 sorted(session_map.values())
             )
+            baselined = self._baseline_after_gap(show_date, sessions, closed_sessions)
+            quiet = baselined is not None
             if closed_sessions:
                 tally.suppressed_closed += len(closed_sessions)
                 closed_keys = {
@@ -6549,7 +6607,7 @@ class Watcher(MovieWatcherMixin):
             for session in sessions:
                 label = _session_movie_log_label(session, self.config)
                 tally.bookable_movies[label] = tally.bookable_movies.get(label, 0) + 1
-            if self.config.multi_movie_enabled and not self.dry_run:
+            if self.config.multi_movie_enabled and not self.dry_run and not quiet:
                 self._observe_movies(show_date, sessions)
             if self.config.multi_movie_enabled and not self.config.sitewide_rotation and not self.config.opening_channel_id and not self.dry_run:
                 watched = []
@@ -6575,9 +6633,8 @@ class Watcher(MovieWatcherMixin):
                         )
                     )
                 ]
-                existing_sessions = [
-                    session for session in sessions if session not in new_sessions
-                ]
+                existing_sessions = [s for s in sessions if s not in new_sessions
+                                     and (not baselined or s not in baselined)]
                 if new_sessions:
                     if self.config.seat_poll_interval_seconds:
                         self._alert_new_sessions_only(new_sessions, tally)
@@ -6598,7 +6655,10 @@ class Watcher(MovieWatcherMixin):
             if self.config.private_dune_sweet:
                 self._observe_private_dune(payload, sessions)
             if self._format_worker and isinstance(payload, dict) and isinstance(payload.get("data"), list):
-                self._format_worker.submit(show_date, payload["data"])
+                if quiet:
+                    self._format_worker.submit(show_date, payload["data"], quiet=True)
+                else:
+                    self._format_worker.submit(show_date, payload["data"])
 
     def _skip_seat_audience(self, key: str, tally: "_CycleTally") -> None:
         tally.no_seat_audience.add(key)
@@ -7474,6 +7534,8 @@ class Watcher(MovieWatcherMixin):
 
         if errors:
             unique_errors = sorted(set(errors.values()))
+            if not tally.successful_dates:
+                self._arm_opening_baseline("일정 전체 조회 실패")
             sample_dates = ", ".join(
                 show_date.isoformat() for show_date in sorted(errors)[:4]
             )
@@ -7818,6 +7880,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     command_stop_event = threading.Event()
     command_thread: threading.Thread | None = None
     if not args.dry_run:
+        watcher._arm_opening_baseline("감시 프로세스 시작")
         watcher.start_delivery_worker()
     if config.subscriptions_enabled and not args.dry_run:
         command_thread = threading.Thread(

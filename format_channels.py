@@ -92,8 +92,8 @@ class FormatWorker:
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._run, name="format-channel-worker", daemon=True)
 
-    def submit(self, day, rows):
-        self.inbox.put((day, rows))
+    def submit(self, day, rows, *, quiet=False):
+        self.inbox.put((day, rows, quiet))
 
     def close(self):
         self.stop.set()
@@ -114,8 +114,9 @@ class FormatWorker:
                         except queue.Empty:
                             pass
                     if item is not None:
-                        day, rows = item
-                        baseline, counts, n = store.observe(day.isoformat(), self.extract(day, rows), self.render, time.time(), self.active())
+                        day, rows, quiet = item
+                        baseline, counts, n = store.observe(day.isoformat(), self.extract(day, rows), self.render,
+                                                            time.time(), () if quiet else self.active())
                         if baseline or n:
                             self.log.info("특별관 %s %s: 4DX %d회차, SCREENX %d회차, 신규 게시 대기 %d건",
                                           "최초 기록" if baseline else "신규 감지", day, counts["4DX"], counts["SCREENX"], n)

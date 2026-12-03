@@ -104,6 +104,25 @@ class FormatChannelTests(unittest.TestCase):
             self.w._format_senders.clients[kind].send_message.assert_not_called()
         self.w.telegram.send_message.assert_not_called()
 
+    def test_recovery_result_is_recorded_without_posts_even_with_active_channels(self):
+        path = self.root / "recovery.db"
+        worker = FormatWorker(path, "2026-12-15", self.w._format_shows, self.w._format_messages,
+                              Mock(), self.logger)
+        old = [self.show("4DX", at="1500"), self.show("SCREENX", at="1500")]
+        new = [self.show("4DX", at="2000"), self.show("SCREENX", at="2000")]
+        worker.submit(self.day, old, quiet=True)
+        worker.submit(self.day, old + new)
+        worker.stop.set()  # Drain inputs to disk only; never publish a test message.
+        worker.thread.start()
+        worker.thread.join(3)
+        self.assertFalse(worker.thread.is_alive())
+        store = FormatStore(path, "2026-12-15")
+        self.addCleanup(store.db.close)
+        self.assertEqual(store.db.execute("SELECT count(*) FROM seen").fetchone(), (4,))
+        posts = store.db.execute("SELECT kind, body FROM posts ORDER BY kind").fetchall()
+        self.assertEqual([kind for kind, _ in posts], ["4DX", "SCREENX"])
+        self.assertTrue(all("20:00" in body and "15:00" not in body for _, body in posts))
+
     def test_private_credentials_reload_and_reject_shared_ids(self):
         path = self.root/"format-channel-bots.json"
         ids = {"4DX":"-10011","SCREENX":"-10022"}

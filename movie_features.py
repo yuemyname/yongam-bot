@@ -314,7 +314,7 @@ class MovieStateMixin:
 
 
 class MovieWatcherMixin:
-    def _observe_movies(self, show_date, sessions):
+    def _observe_movies(self, show_date, sessions, *, quiet=False):
         """An empty *successful* day replaces only that day's cached sessions."""
         now = self.config.local_now().isoformat()
         with self.state._lock:
@@ -334,7 +334,7 @@ class MovieWatcherMixin:
                 fresh = number not in catalog
                 record = catalog.setdefault(number, {"first_seen": now})
                 record.update(title=session.movie_label, last_seen=now)
-                if fresh and not self.config.sitewide_rotation and self.state.movie_catalog_ready():
+                if fresh and not quiet and not self.config.sitewide_rotation and self.state.movie_catalog_ready():
                     for chat_id in self.state.rotate_broadcast_recipients("movie", self.state.subscriber_ids()):
                         lang = self.state.language(chat_id)
                         text = choose(lang,
@@ -344,7 +344,8 @@ class MovieWatcherMixin:
                             reply_markup={"inline_keyboard": [[{"text": choose(lang, "🔔 이 영화 알림 받기", "🔔 Follow this movie"), "callback_data": f"mv:{number}:1"}]]})
             # Discovery dedup and notifications are committed together, even
             # when there are no movie-alert subscribers yet.
-            self.state.save()
+            if not quiet:  # the caller commits the recovery snapshot and catalog together
+                self.state.save()
         self._delivery_wake_event.set()
 
     def _movie_menu(self, chat_id, page=0, *, include_notes=True):
