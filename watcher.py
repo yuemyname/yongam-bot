@@ -2760,19 +2760,42 @@ class StateStore(MovieStateMixin):
                     removed += 1
         return removed
 
-    def note_schedule_failure(self, show_date: dt.date) -> bool:
-        """Persist a failed or skipped date so the next cycle prioritizes it."""
+    def note_schedule_failure(self, show_date: dt.date, *, timed_out: bool | None = None) -> bool:
+        """None queues a skipped date, without counting it as an attempt."""
 
         date_text = show_date.isoformat()
         with self._lock:
             bucket = self.data.setdefault("failed_schedule_dates", {})
-            if date_text in bucket:
-                return False
-            bucket[date_text] = {
-                "date": date_text,
-                "failed_at": dt.datetime.now(dt.timezone.utc).isoformat(),
-            }
-            return True
+            added = date_text not in bucket
+            if added:
+                bucket[date_text] = {"date": date_text, "failed_at": dt.datetime.now(dt.timezone.utc).isoformat()}
+            rec = bucket[date_text]
+            if timed_out is True:
+                rec["timeout_streak"] = rec.get("timeout_streak", 0) + 1
+                return True
+            if timed_out is False and "timeout_streak" in rec:
+                del rec["timeout_streak"]
+                rec.pop("timeout_notified_at", None)
+                return True
+            return added
+
+    def due_schedule_timeouts(self, days: set[dt.date], now: float, cooldown: int) -> dict[dt.date, int]:
+        with self._lock:
+            due = {}
+            for day in sorted(days):
+                rec = self.data["failed_schedule_dates"].get(day.isoformat(), {})
+                count = rec.get("timeout_streak", 0)
+                last = rec.get("timeout_notified_at")
+                if count >= 2 and (last is None or now - last >= cooldown):
+                    due[day] = count
+            return due
+
+    def mark_schedule_timeouts_notified(self, days: set[dt.date], now: float) -> None:
+        with self._lock:
+            for day in days:
+                rec = self.data["failed_schedule_dates"].get(day.isoformat())
+                if rec and rec.get("timeout_streak"):
+                    rec["timeout_notified_at"] = now
 
     def clear_schedule_failure(self, show_date: dt.date) -> bool:
         with self._lock:
@@ -3621,6 +3644,7 @@ class _CycleTally:
     """Totals a cycle accumulates while walking the schedule date by date."""
 
     successful_dates: int = 0
+    schedule_timeouts: set[dt.date] = dataclasses.field(default_factory=set)
     matching_sessions: int = 0
     bookable_movies: dict[str, int] = dataclasses.field(default_factory=dict)
     no_seat_audience: set[str] = dataclasses.field(default_factory=set)
@@ -6430,9 +6454,14 @@ class Watcher(MovieWatcherMixin):
             except FetchError as exc:
                 message = str(exc)
                 errors[show_date] = message
+                # Transport wraps the actual socket exception. Do not infer an
+                # access refusal, HTTP status or JSON failure from text matching.
+                timed_out = isinstance(exc.__cause__, TimeoutError)
+                if timed_out:
+                    tally.schedule_timeouts.add(show_date)
                 if not self.dry_run:
                     tally.dirty = (
-                        self.state.note_schedule_failure(show_date) or tally.dirty
+                        self.state.note_schedule_failure(show_date, timed_out=timed_out) or tally.dirty
                     )
                 if "HTTP 429" in message:
                     # The guard at the top of the next iteration is what counts
@@ -6462,7 +6491,7 @@ class Watcher(MovieWatcherMixin):
                 errors[show_date] = f"예상하지 못한 조회 오류: {type(exc).__name__}"
                 if not self.dry_run:
                     tally.dirty = (
-                        self.state.note_schedule_failure(show_date) or tally.dirty
+                        self.state.note_schedule_failure(show_date, timed_out=False) or tally.dirty
                     )
             finally:
                 if not prefetched:
@@ -7199,6 +7228,56 @@ class Watcher(MovieWatcherMixin):
                                  ", ".join(str(d) for d in after.priority_dates))
         return attempted, plan
 
+    def _notify_schedule_errors(self, errors: dict[dt.date, str], tally: _CycleTally) -> bool:
+        """Debounce partial timeouts per date, independently of the outage cooldown."""
+        full = tally.successful_dates == 0
+        timeouts = tally.schedule_timeouts.intersection(errors)
+        immediate = {d: msg for d, msg in errors.items() if full or d not in timeouts}
+        cooldown = self.config.error_alert_cooldown_seconds
+        now = time.time()
+        repeated = self.state.due_schedule_timeouts(timeouts, now, cooldown)
+        fingerprint = ""
+        urgent = False
+        recovered = False
+        if immediate:
+            source = ("full" if full else "partial") + "\n" + "\n".join(sorted(set(immediate.values())))
+            fingerprint = hashlib.sha256(source.encode()).hexdigest()
+            urgent = self.state.should_notify_error(fingerprint, cooldown)
+        else:
+            # Successful dates mean a previous whole-cycle outage has ended,
+            # even if one individual date still times out. Keep its own streak.
+            recovered = self.state.clear_error()
+        if not urgent and not repeated:
+            return recovered
+
+        recipients = self._operator_recipients()
+        en = bool(recipients and self.state.language(recipients[0]) == "en")
+        attempted = tally.successful_dates + len(errors)
+        if en:
+            lines = ["⚠️ CGV schedule check", f"{'All' if full else 'Some'} dates failed ({len(errors)}/{attempted})."]
+        else:
+            lines = ["⚠️ CGV 감시 조회 오류", f"{'전체' if full else '일부'} 날짜 조회에 실패했습니다 ({len(errors)}/{attempted}일)."]
+        if immediate:
+            # In mixed incidents, never hide an explicit refusal behind a timeout.
+            reasons = sorted(set(immediate.values()), key=lambda s: ("HTTP 403" not in s and "HTTP 429" not in s, s))
+            reason = "CGV schedule request timed out." if en and timeouts == errors.keys() else reasons[0]
+            lines.append(("Reason: " if en else "원인: ") + reason)
+        if repeated:
+            details = ", ".join(f"{d} ({n}{' times' if en else '회'})" for d, n in repeated.items())
+            lines.append(("Consecutive timeouts: " if en else "같은 상영일 연속 시간 초과: ") + details)
+        if tally.schedule_skipped_dates:
+            n = tally.schedule_skipped_dates
+            lines.append(f"Skipped {n} dates due to request limits." if en else f"요청 제한으로 남은 {n}일 조회를 생략했습니다.")
+        lines.append("Monitoring continues and will retry automatically." if en else
+                     "감시기는 계속 실행되며 자동 대기 후 다시 시도합니다.")
+        delivered, failed, total = self._broadcast_message("\n".join(lines), category=ALERT_SYSTEM, recipients=recipients)
+        if delivered or failed or total == 0:
+            if urgent:
+                self.state.mark_error_notified(fingerprint)
+            self.state.mark_schedule_timeouts_notified(timeouts if full else set(repeated), now)
+            return True
+        return recovered
+
     def run_cycle(self) -> CycleResult:
         if self._cgv_recovery_blocks_scan():
             return CycleResult(0, 0, 0, 0, cgv_paused=True)
@@ -7384,8 +7463,6 @@ class Watcher(MovieWatcherMixin):
 
         if errors:
             unique_errors = sorted(set(errors.values()))
-            fingerprint_source = "\n".join(unique_errors)
-            fingerprint = hashlib.sha256(fingerprint_source.encode("utf-8")).hexdigest()
             sample_dates = ", ".join(
                 show_date.isoformat() for show_date in sorted(errors)[:4]
             )
@@ -7396,33 +7473,8 @@ class Watcher(MovieWatcherMixin):
                 sample_dates,
                 unique_errors[0],
             )
-            if (
-                not self.dry_run
-                and not cgv_paused
-                and self.state.should_notify_error(
-                    fingerprint, self.config.error_alert_cooldown_seconds
-                )
-            ):
-                status_word = "전체" if len(errors) == len(dates) else "일부"
-                error_text = (
-                    "⚠️ CGV 감시 조회 오류\n"
-                    f"{status_word} 날짜 조회에 실패했습니다 ({len(errors)}/{len(dates)}일).\n"
-                    f"원인: {unique_errors[0]}\n"
-                    + (
-                        f"요청 제한으로 남은 {tally.schedule_skipped_dates}일 조회를 생략했습니다.\n"
-                        if tally.schedule_skipped_dates
-                        else ""
-                    )
-                    + "감시기는 계속 실행되며 자동 대기 후 다시 시도합니다."
-                )
-                delivered, _failed, total = self._broadcast_message(
-                    error_text,
-                    category=ALERT_SYSTEM,
-                    recipients=self._operator_recipients(),
-                )
-                if delivered or _failed or total == 0:
-                    self.state.mark_error_notified(fingerprint)
-                    tally.dirty = True
+            if not self.dry_run and not cgv_paused:
+                tally.dirty = self._notify_schedule_errors(errors, tally) or tally.dirty
         elif self.state.clear_error():
             tally.dirty = True
 
