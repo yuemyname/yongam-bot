@@ -63,7 +63,7 @@ class OpeningGapTests(unittest.TestCase):
         self.assertEqual(self.scan(self.a), 0)
         self.assertEqual(self.scan(self.a, "1430"), 1)
         self.assertEqual(self.scan(self.b, "1800", film=DOOMSDAY_MOVIE_NO), 0)
-        self.assertTrue(self.w.state.data["yongsan_doomsday_debut_handled"])
+        self.assertTrue(any(f":{DOOMSDAY_MOVIE_NO}:" in k for k in self.w.state.data["notified"]))
         self.assertTrue(all(r.get("movie_no") != DOOMSDAY_MOVIE_NO for _, r in self.w.state.pending_deliveries()))
 
     def test_sleep_gap_not_normal_rotation_and_no_late_discovery_notice(self):

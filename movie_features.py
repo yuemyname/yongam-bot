@@ -36,11 +36,6 @@ def channel_guide(lang, config):
     return "\n".join((title, *links, "", imax_note))
 
 
-def regular_opening_note(lang):
-    text = choose(lang,
-        "둠스데이 첫 오픈은 다른 영화만 골라도 한 번 알려드려요. ‘수신 안 함’이거나 신규 오픈·상영 요일 설정과 맞지 않으면 보내지 않아요. 이후 일반관도 받으려면 /movies 에서 ‘전체 영화’ 또는 둠스데이를 선택하세요.",
-        "Doomsday’s first opening is included even if you chose other films, unless movie alerts are off. Opening-alert and show-day settings still apply. For later standard-screen openings, choose All films or Doomsday in /movies.")
-    return text + choose(lang, " 일반관 알림은 개인 봇으로만 보내요.", " Standard-screen alerts go to personal chats only.")
 
 
 def choose(lang, ko, en):
@@ -95,7 +90,6 @@ def _movie_summary_chunks(header, blocks, limit=4000):
 
 
 class MovieStateMixin:
-    doomsday_regular = False
     all_imax_movies = False
     optional_movie_picker = False
     def configure_movies(self, movie_no, movie_label):
@@ -110,6 +104,7 @@ class MovieStateMixin:
     def configure_opening_watch(self, config):
         """Seed from past, site-scoped showing records, never from a movie's mere catalog presence."""
         self._opening_watch = None
+        self._prelisted_movies = {n for n, _ in config.opening_targets()}
         if not (config.multi_movie_enabled and config.scan_mode == "monthly"
                 and config.monthly_priority_date and config.monthly_pin_movie_no and config.monthly_follow_movies):
             return
@@ -122,7 +117,7 @@ class MovieStateMixin:
             self._opening_watch = (record, pin, trigger, set(config.monthly_follow_movies) | {trigger})
             for saved in self.data["notified"]:
                 parts = saved.split(":", 3)
-                if len(parts) == 4 and parts[0] == config.site_no:
+                if len(parts) == 4 and parts[0] == config.site_no and ":regular:" not in parts[3]:
                     self.note_open_showing(parts[1], parts[2])
 
     def note_open_showing(self, number, day):
@@ -144,20 +139,59 @@ class MovieStateMixin:
                 return True
         return False
 
-    def configure_doomsday_debut(self):
-        """Migrate before the first observation: an old opening is never a new debut."""
-        if not self.doomsday_regular:
-            return
+    def retire_standard_openings(self):
+        """Preserve old dedup keys and subscribers, but never use standard shows as IMAX evidence."""
         with self._lock:
-            flag = "yongsan_doomsday_debut_handled"
-            if flag not in self.data:
-                self.data[flag] = (
-                    any(key.startswith(f"0013:{DOOMSDAY_MOVIE_NO}:") for key in self.data["notified"])
-                    or any(key.startswith("0013:") and rec.get("latest", {}).get(DOOMSDAY_MOVIE_NO)
-                           for key, rec in self.data.get("opening_watches", {}).items())
-                )
-            if type(self.data[flag]) is not bool:
-                raise RuntimeError("Invalid persisted Doomsday debut state")
+            number = DOOMSDAY_MOVIE_NO
+            regular, imax = set(), set()
+            for key in self.data["notified"]:
+                parts = key.split(":", 3)
+                if len(parts) == 4 and parts[:2] == ["0013", number]:
+                    _, _, day, suffix = parts
+                    (regular if ":regular:" in suffix else imax).add(day)
+            changed = False
+            for day, cached in self.data["movie_sessions"].items():
+                kept = []
+                for show in cached.get("sessions", []):
+                    if show.get("movie_no") == number:
+                        if show.get("regular_room"):
+                            regular.add(day)
+                            changed = True
+                            continue
+                        imax.add(day)
+                    kept.append(show)
+                if len(kept) != len(cached.get("sessions", [])):
+                    cached["sessions"] = kept
+            # Drop only opens from the retired format, including unsent legacy channel copies.
+            pending = self.data["pending_deliveries"]
+            for key, item in list(pending.items()):
+                if (item.get("movie_no") == number and item.get("category") in {"open", "channel_open"}
+                        and (item.get("explicit_movie_only") or item.get("text", "").partition("\n")[0]
+                             == "🎟️ CGV 예매 오픈 감지 [일반관]")):
+                    del pending[key]
+                    changed = True
+            obsolete = regular - imax
+            for key, watch in self.data.get("opening_watches", {}).items():
+                if not key.startswith("0013:") or not obsolete:
+                    continue
+                days = watch.get("days", {}).get(number, {})
+                for day in obsolete.intersection(days):
+                    del days[day]
+                    changed = True
+                latest = watch.get("latest", {})
+                if latest.get(number) in obsolete:
+                    remaining = set(days) | imax
+                    if remaining:
+                        latest[number] = max(remaining)
+                    else:
+                        del latest[number]
+                    changed = True
+                if key.startswith(f"0013:{number}:") and key.rsplit(":", 1)[-1] in obsolete and watch.get("opened"):
+                    watch["opened"] = False
+                    for field in ("neighbors_complete", "neighbors_checked", "neighbor_errors"):
+                        watch.pop(field, None)
+                    changed = True
+            return changed
 
     def observed_movie_dates(self):
         with self._lock:
@@ -285,7 +319,6 @@ class MovieStateMixin:
                 for key, delivery in list(pending.items()):
                     if (delivery.get("chat_id") == str(chat_id)
                             and delivery.get("category") in {"open", "seats", "seats_sweet", "seats_unclassified", "movie_summary"}
-                            and not delivery.get("doomsday_debut")
                             and (delivery.get("category") == "movie_summary" or delivery.get("explicit_movie_only")
                                  or selected or not self.optional_movie_picker)
                             and (delivery.get("movie_no") or self.default_movie_no) == movie_no):
@@ -297,8 +330,7 @@ class MovieStateMixin:
             catalog = copy.deepcopy(self.data.get("movie_catalog", {}))
             default = getattr(self, "default_movie_no", "30001323")
             catalog.setdefault(default, {"title": getattr(self, "default_movie_label", "오디세이"), "first_seen": "", "last_seen": ""})
-            if self.doomsday_regular:
-                # Selectable before opening, without fabricating an observation.
+            if DOOMSDAY_MOVIE_NO in getattr(self, "_prelisted_movies", ()):
                 catalog.setdefault(DOOMSDAY_MOVIE_NO, {"title": "어벤져스: 둠스데이", "first_seen": "", "last_seen": ""})
             return catalog
 
@@ -384,8 +416,7 @@ class MovieWatcherMixin:
         if guide:
             for ko, en, url in YONGSAN_CHANNELS:
                 keyboard.append([{"text": choose(lang, f"📢 {ko} 채널 열기", f"📢 Open {en} channel"), "url": url}])
-        notes = ([guide, regular_opening_note(lang) if self.config.doomsday_regular else ""]
-                 if include_notes else [])
+        notes = [guide] if include_notes else []
         suffix = "".join("\n\n" + note for note in notes if note)
         room = 3500 * 2 - len(suffix.encode("utf-16-le"))
         return text.encode("utf-16-le")[:room].decode("utf-16-le", errors="ignore") + suffix, {"inline_keyboard": keyboard}
@@ -537,7 +568,7 @@ class MovieWatcherMixin:
         now = self.config.local_now()
         for record in self.state.data["movie_sessions"].values():
             for raw in record.get("sessions", []):
-                if raw.get("movie_no") != movie_no:
+                if raw.get("movie_no") != movie_no or raw.get("regular_room"):
                     continue
                 session = self._session_class(**raw)
                 start = session.start_datetime(self.config.timezone_name)
@@ -551,8 +582,7 @@ class MovieWatcherMixin:
             for session in sessions:
                 remaining = (choose(lang, f"{session.remaining_seats}석", f"{session.remaining_seats} seats")
                              if session.remaining_seats is not None else choose(lang, "미확인", "Unknown"))
-                room = f" · {session.room_label}" if session.regular_room else ""
-                lines.append(f"{session.start_time} - {remaining}{room}")
+                lines.append(f"{session.start_time} - {remaining}")
             # All showings of this movie/date share the same booking URL.
             lines.append(self._booking_url(sessions[0], self.config))
             blocks.append("\n".join(lines))
@@ -653,8 +683,6 @@ def _public_service_notes(lang, config):
     notes = []
     if guide := channel_guide(lang, config):
         notes.append(guide)
-    if config.doomsday_regular:
-        notes.append(regular_opening_note(lang))
     if config.open_only_mode:
         notes.append(choose(lang,
             "⚠️ 현재 신규 오픈 전용 운영 중입니다. 잔여좌석 조회·알림은 중단되어 있습니다. 기존 '잔여좌석만' 구독자의 신규 오픈 수신 설정: /mode_open",
