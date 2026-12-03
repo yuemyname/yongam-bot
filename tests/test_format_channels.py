@@ -97,6 +97,13 @@ class FormatChannelTests(unittest.TestCase):
         self.assertFalse(self.w._telegram_broadcast_limiter.mock_calls)
         self.assertIsNone(self.w._telegram_pause_until())
 
+    def test_paused_format_channels_do_not_send_existing_posts(self):
+        (self.w.config.project_dir / "public-channels.paused").touch()
+        for kind in ("4DX", "SCREENX"):
+            self.assertEqual(self.w._send_format_post(kind, "queued", 1), (False, 0, False))
+            self.w._format_senders.clients[kind].send_message.assert_not_called()
+        self.w.telegram.send_message.assert_not_called()
+
     def test_private_credentials_reload_and_reject_shared_ids(self):
         path = self.root/"format-channel-bots.json"
         ids = {"4DX":"-10011","SCREENX":"-10022"}

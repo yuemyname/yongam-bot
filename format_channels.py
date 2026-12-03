@@ -135,6 +135,9 @@ class FormatWorker:
                             self.log.info("특별관 채널 게시 성공: %s", kind)
                         elif delay:
                             store.finish(key, time.time()+delay, flood=flood)
+                        else:
+                            store.finish(key)  # suppressed by the public-channel pause
+                            self.log.info("특별관 채널 게시 생략: %s", kind)
             except Exception as exc:
                 self.log.error("특별관 작업 오류 (%s): IMAX 조회/발송은 계속합니다.", type(exc).__name__)
                 if self.stop.wait(3):

@@ -42,6 +42,30 @@ class OpeningChannelTests(unittest.TestCase):
         due = self.w._ordered_delivery_candidates(self.s.pending_deliveries(), self.cfg.opening_channel_id)
         self.w._retry_pending_deliveries(due)
 
+    def test_public_pause_skips_old_queue_keeps_personal_alerts_and_does_not_replay(self):
+        self.s.add_subscriber("11", initial_movies=[self.film], initial_alert_mode="open")
+        self.alert()
+        self.assertIn(self.channel, [r["chat_id"] for _, r in self.s.pending_deliveries()])
+        marker = self.cfg.project_dir / "public-channels.paused"
+        marker.touch()
+        self.boot()
+        self.step()
+        self.step()
+        self.assertIn("11", self.targets())
+        self.assertNotIn(self.channel, self.targets())
+        later = dataclasses.replace(self.show, start_time="18:00")
+        self.alert(later)
+        self.assertNotIn(self.channel, [r["chat_id"] for _, r in self.s.pending_deliveries()])
+        self.step()
+        self.assertEqual(self.targets().count("11"), 2)
+        marker.unlink()
+        self.boot()
+        self.alert(later)
+        self.assertFalse(self.s.pending_deliveries())
+        self.alert(dataclasses.replace(self.show, start_time="19:00"))
+        self.step()
+        self.assertEqual(self.targets(), [self.channel])
+
     def doomsday_rooms(self):
         day = dt.date(2026, 12, 16)
         def standard(room, **extra):

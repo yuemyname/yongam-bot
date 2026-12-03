@@ -748,3 +748,5 @@ python3 -m unittest discover -s tests -v
 ```
 
 실제 `.env`, Bot Token, 구독자 상태 파일과 로그는 Git에 포함하지 마세요.
+
+운영 디렉터리의 `.env` 옆에 빈 파일 `public-channels.paused`가 있으면 IMAX·4DX·SCREENX 채널의 자동 게시가 중지됩니다. 개인 구독·운영자 알림과 시간표 조회는 그대로 작동합니다. 중지 중 발견한 회차도 기록하므로 파일을 제거해 재개해도 그 회차들을 소급 게시하지 않습니다. 이 전환을 지원하는 버전에서는 재시작할 필요가 없습니다.

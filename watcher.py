@@ -666,6 +666,12 @@ class Config:
     channel_screenx: str = ""
 
     @property
+    def public_channels_paused(self) -> bool:
+        # An owner-controlled switch outside the release; no token or bot restart
+        # is needed to pause/resume. Keep observing shows for deduplication.
+        return os.path.lexists(self.project_dir / "public-channels.paused")
+
+    @property
     def sitewide_rotation(self) -> bool:
         return self.multi_movie_enabled and not self.movie_selection_required
 
@@ -4139,6 +4145,8 @@ class Watcher(MovieWatcherMixin):
                    min(s.start_datetime(self.config.timezone_name).timestamp() for s in chunk))
 
     def _send_format_post(self, kind, body, attempts):
+        if self.config.public_channels_paused:
+            return False, 0, False  # suppressed, not sent and not retryable
         target = {"4DX": self.config.channel_4dx, "SCREENX": self.config.channel_screenx}[kind]
         client = self._format_senders.clients.get(kind)
         if client is None:
@@ -4177,7 +4185,8 @@ class Watcher(MovieWatcherMixin):
                 lambda token: TelegramClient(token, "", timeout=8), self.logger)
             self._format_worker = FormatWorker(self.config.state_file.parent / "format-openings.sqlite3",
                 self.config.target_range()[1].isoformat(), self._format_shows, self._format_messages,
-                self._send_format_post, self.logger, active=self._format_senders.refresh)
+                self._send_format_post, self.logger,
+                active=lambda: () if self.config.public_channels_paused else self._format_senders.refresh())
             self._format_worker.thread.start()
             self.logger.info("용산 4DX·SCREENX 특별관 감시 시작: %s, CGV 추가 요청 없음", mode)
         self.logger.info(
@@ -4862,7 +4871,8 @@ class Watcher(MovieWatcherMixin):
             for session in sessions:
                 self.state.mark_notified(session.notification_key(
                     site_no=self.config.site_no, movie_no=self.config.movie_no), session)
-            if channel:
+            publish_to_channel = bool(channel and not self.config.public_channels_paused)
+            if publish_to_channel:
                 self.state.queue_pending_delivery(channel, text, ALERT_CHANNEL_OPEN, show_date=day, movie_no=movie)
             added = self.state.queue_broadcast_deliveries(recipients, text, ALERT_OPEN,
                 show_date=day, movie_no=movie, priority_recipient=str(self.config.telegram_chat_id).strip(),
@@ -4871,7 +4881,8 @@ class Watcher(MovieWatcherMixin):
                 self.state.save()
         if debut:
             self.logger.info("둠스데이 최초 오픈: 영화 선택 무관, 개인 대상 %d명, 상영일 %s", len(recipients), day)
-        self.logger.info("신규 오픈 대기열: 채널 우선, 개인 대상 %d명, 영화 %s, 상영일 %s", len(recipients), movie, day)
+        self.logger.info("신규 오픈 대기열: %s, 개인 대상 %d명, 영화 %s, 상영일 %s",
+                         "채널 우선" if publish_to_channel else "개인 발송만", len(recipients), movie, day)
         if self._delivery_worker_running():
             self._delivery_wake_event.set()
         else:  # --once: use the same ordered delivery path; never send unrelated queued records.
@@ -5167,7 +5178,7 @@ class Watcher(MovieWatcherMixin):
             # ALERT_SYSTEM has no subscribers by design — it is addressed to
             # the operator — so ask the same source the original send used.
             if category == ALERT_CHANNEL_OPEN:
-                if chat_id != self.config.opening_channel_id:
+                if chat_id != self.config.opening_channel_id or self.config.public_channels_paused:
                     changed = self.state.remove_pending_delivery(key) or changed
                     continue
             elif category == ALERT_OPEN:
@@ -7773,7 +7784,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         logger.info("신규 오픈 전용 운영: 일정 API만 조회, 좌석 API·취소표 알림 중단")
     else:
         logger.info("신규 오픈·잔여 좌석 운영: 좌석 API 403·429 대기는 일정 조회와 분리")
-    if config.opening_channel_id:
+    if config.public_channels_paused:
+        logger.info("공개 채널 자동 게시 중지: IMAX·4DX·SCREENX / 개인 알림·시간표 감시 유지")
+    elif config.opening_channel_id:
         logger.info("신규 오픈 채널 연결 활성: 전체 영화 채널 우선 게시, 이후 개인 설정별 발송")
     if config.continuous_opening_scan:
         logger.info("월간 연속 감시 활성: 매 주기 지정일 먼저, 나머지는 오래된 조회부터. 응답 후 최소 %d초 · 403/429 중단 유지",
