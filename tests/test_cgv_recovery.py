@@ -180,7 +180,7 @@ class CgvRecoveryTests(RecoveryFixture):
         self.assertEqual(restarted.run_cycle().successful_dates, 1)
         restarted.cgv.fetch_date.assert_called_once_with(self.config.target_start)
 
-    def test_successful_probe_does_not_lose_a_new_opening(self):
+    def test_successful_probe_baselines_existing_openings_without_replaying(self):
         self.due()
         self.watcher.cgv.fetch_date.return_value = {
             "statusCode": "0",
@@ -190,12 +190,13 @@ class CgvRecoveryTests(RecoveryFixture):
             }],
         }
         result = self.watcher.run_cycle()
-        self.assertEqual(result.new_sessions, 1)
+        self.assertEqual(result.new_sessions, 0)
         self.assertEqual(result.successful_dates, 1)
         self.watcher.cgv.fetch_date.assert_called_once()
         self.watcher.cgv.fetch_seat_snapshot.assert_not_called()
         texts = [call.args[0] for call in self.watcher.telegram.send_message.call_args_list]
-        self.assertTrue(any("14:30" in text for text in texts))
+        self.assertFalse(any("14:30" in text for text in texts))
+        self.assertTrue(any("recovery_observed_at" in rec for rec in self.watcher.state.data["notified"].values()))
 
     def test_any_failed_or_invalid_probe_halts_without_retry(self):
         failures = [
