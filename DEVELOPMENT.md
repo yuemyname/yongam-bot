@@ -9,6 +9,7 @@
 3. `/setcommands`를 실행하고 아래 명령어를 등록합니다.
 
 ```text
+coffee - 개발자에게 커피 후원
 start - 알림 구독
 stop - 알림 해지
 status - 구독 상태 확인
@@ -33,7 +34,6 @@ count_1 - 1석부터 모두 받기
 count_2 - 2석 이상 남았을 때만 받기
 desc - 봇 설명과 사용 방법
 developer - 개발자 인스타그램 문의
-coffee - 개발자에게 커피 후원
 help - 사용법 보기
 ```
 

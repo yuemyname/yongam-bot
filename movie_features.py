@@ -42,6 +42,15 @@ def choose(lang, ko, en):
     return en if lang == "en" else ko
 
 
+def coffee_reply(lang):
+    title = choose(lang, "☕ 개발자에게 커피 한 잔 후원하기", "☕ Buy the developer a coffee")
+    kakao = choose(lang, "카카오페이", "Kakao Pay")
+    note = choose(lang, "후원 여부와 관계없이 모든 알림 기능은 동일하게 제공됩니다.",
+                  "All alerts are available regardless of donations.")
+    return (f"{title}\n\n{kakao}: https://qr.kakaopay.com/Ej7tj1HpG\n"
+            f"Buy Me a Coffee: https://buymeacoffee.com/yuemyname\n\n{note}")
+
+
 def optional_movie_rule(lang):
     return choose(lang,
         "‘전체 영화’는 앞으로 추가될 영화도 포함해요. 원하는 영화만 받으려면 제목을 누르세요. ‘수신 안 함’은 구독을 유지하고 개인 영화 알림만 꺼요. 처음 구독하거나 마지막 개별 영화 선택을 해제하면 기본값은 ‘용산 IMAX 모든 영화’예요.",
@@ -649,8 +658,10 @@ class MovieWatcherMixin:
             return original
         if command in {"/stop", "/unsubscribe"}:
             return "🔕 Unsubscribed. /start to subscribe again.\n/language — Language" + ("\nNew subscriptions are currently closed." if not self.config.new_subscriptions_enabled else "")
-        if command in {"/developer", "/coffee", "/donate"}:
-            return ("💬 Developer contact (not CGV support)\nhttps://www.instagram.com/silverflowerstar/" if command == "/developer" else "☕ Support the developer on Buy Me a Coffee\nhttps://buymeacoffee.com/yuemyname\nAll alerts are available regardless of donations.")
+        if command == "/developer":
+            return "💬 Developer contact (not CGV support)\nhttps://www.instagram.com/silverflowerstar/"
+        if command in {"/coffee", "/donate"}:
+            return coffee_reply(lang)
         if re.fullmatch(r"/(mode.*|alert|day.*|date.*|time.*|seat.*|count.*)", command):
             if not self.state.is_subscribed(chat_id):
                 return "Please subscribe with /start first."
@@ -697,6 +708,7 @@ def _public_service_notes(lang, config):
 def public_help(lang, config):
     """A compact command index, not the detailed /desc walkthrough."""
     commands = [
+        ("coffee", "개발자에게 커피 후원", "Buy the developer a coffee"),
         ("start", "알림 구독·영화 선택" if config.multi_movie_enabled and not config.all_imax_movies else "알림 구독",
          "Subscribe / choose movies" if config.multi_movie_enabled and not config.all_imax_movies else "Subscribe"),
         ("stop", "알림 해지", "Unsubscribe"),
@@ -712,7 +724,7 @@ def public_help(lang, config):
         ("seat_sweet", "명당 좌석", "Sweet spots"),
         ("count", "최소 좌석 수", "Minimum seats"), ("count_1", "1석 이상", "At least 1"), ("count_2", "2석 이상", "At least 2"),
         ("desc", "봇 설명과 사용법", "About and usage"), ("developer", "개발자 인스타그램 문의", "Contact developer"),
-        ("coffee", "개발자 커피 후원", "Support developer"), ("help", "전체 명령어", "All commands")]
+        ("help", "전체 명령어", "All commands")]
     if not config.multi_movie_enabled or config.all_imax_movies:
         commands = [entry for entry in commands if entry[0] != "movies"]
     if config.open_only_mode:

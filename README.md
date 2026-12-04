@@ -30,6 +30,7 @@ CGV 용산아이파크몰 IMAX의 예매 오픈과 예매 가능한 좌석을 Te
 
 | 명령어 | 기능 |
 |---|---|
+| `/coffee` | 카카오페이 또는 Buy Me a Coffee로 개발자에게 커피 후원하기 |
 | `/start` | 알림 구독 또는 현재 설정 확인 |
 | `/stop` | 알림 해지 |
 | `/status` | 현재 구독 상태와 알림 종류 확인 |
@@ -54,7 +55,6 @@ CGV 용산아이파크몰 IMAX의 예매 오픈과 예매 가능한 좌석을 Te
 | `/count_2` | 2석 이상 남아 있을 때만 받기 |
 | `/desc` | 봇 설명과 자세한 사용 방법 보기 |
 | `/developer` | 개발자 인스타그램 문의 링크 보기 |
-| `/coffee` | Buy Me a Coffee에서 개발자에게 커피 후원하기 |
 | `/help` | 사용 가능한 명령어 확인 |
 
 언어 버튼은 봇과의 개인 채팅에서 사용할 수 있습니다.
@@ -65,7 +65,7 @@ CGV 용산아이파크몰 IMAX의 예매 오픈과 예매 가능한 좌석을 Te
 
 문의·오류 제보·의견은 `/developer`를 보내 [개발자 인스타그램](https://www.instagram.com/silverflowerstar/)으로 연락할 수 있습니다. CGV 공식 고객센터가 아닌 봇 개발자의 계정입니다.
 
-봇이 도움이 되었다면 `/coffee`를 보내 [Buy Me a Coffee](https://buymeacoffee.com/yuemyname) 후원 링크를 확인할 수 있습니다. 후원 여부와 관계없이 모든 알림 기능은 동일하게 제공됩니다.
+봇이 도움이 되었다면 `/coffee`에서 [카카오페이](https://qr.kakaopay.com/Ej7tj1HpG) 또는 [Buy Me a Coffee](https://buymeacoffee.com/yuemyname)를 선택할 수 있습니다. 후원 여부와 관계없이 모든 알림 기능은 동일하게 제공됩니다.
 
 ## 어떤 알림이 오나요?
 

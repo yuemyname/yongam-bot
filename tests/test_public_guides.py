@@ -69,7 +69,7 @@ class PublicGuideTests(unittest.TestCase):
             for command in ("/description", "/desc@YongamBot", "/description@YongamBot"):
                 self.assertEqual(self.command(command), expected)
 
-    def test_donation_commands_use_buy_me_a_coffee_in_both_languages(self):
+    def test_donation_commands_offer_both_links_in_both_languages(self):
         chat = self.config.telegram_chat_id
         for language in ("ko", "en"):
             self.watcher.state.set_language(chat, language)
@@ -77,6 +77,8 @@ class PublicGuideTests(unittest.TestCase):
             for command in ("/coffee", "/donate", "/coffee@YongamBot", "/donate@YongamBot"):
                 with self.subTest(language=language, command=command):
                     text = self.command(command)
+                    self.assertEqual(text.count("https://qr.kakaopay.com/Ej7tj1HpG"), 1)
+                    self.assertIn("카카오페이" if language == "ko" else "Kakao Pay", text)
                     self.assertIn("https://buymeacoffee.com/yuemyname", text)
                     self.assertIn("Buy Me a Coffee", text)
                     self.assertNotIn("ko-fi", text.lower())
@@ -95,6 +97,8 @@ class PublicGuideTests(unittest.TestCase):
                 )
                 self.watcher.state.set_language(self.config.telegram_chat_id, "en" if english else "ko")
                 help_text, description = self.command("/help"), self.command("/desc")
+                self.assertEqual(next(line.split()[0] for line in help_text.splitlines()
+                                      if line.startswith("/")), "/coffee")
                 self.assertNotEqual(help_text, description)
                 for text in (help_text, description):
                     self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
