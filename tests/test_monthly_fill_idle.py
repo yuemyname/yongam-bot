@@ -160,6 +160,39 @@ class FillIdleTests(unittest.TestCase):
         self.assertTrue(self.w.state.opening_progress()[0])
         self.assertEqual(self.w._plan_scan(self.today).opening_phase, "next")
 
+    def test_only_dune_keeps_frontier_across_switch_and_does_not_prioritize_doomsday(self):
+        self.enable_movies()
+        for day in (21, 22):
+            self.show(day, self.dune)
+        self.cycle_days()
+        self.cfg = dataclasses.replace(self.cfg, monthly_priority_movie_only=self.dune)
+        self.boot()
+        plan = self.w._plan_scan(self.today)
+        self.assertEqual(plan.priority_dates, (self.dec(23),))
+        self.assertIn(self.dec(16), plan.monthly_rotation)
+        self.assertEqual(set(plan.dates), set(self.cfg.target_dates(today=self.today)))
+        self.assertIn(self.avengers, self.w.state.movie_catalog())
+        self.show(16, self.avengers)
+        self.show(25, self.dune)
+        for _ in range(2):  # allow all ordinary dates to be seen
+            self.cycle_days()
+        self.boot()
+        self.assertTrue(self.w.state.opening_progress()[0])  # observed, not prioritized
+        plan = self.w._plan_scan(self.today)
+        self.assertEqual(plan.core_dates, (self.dec(26),))
+        self.assertEqual(set(plan.gap_assignments), {(self.dune, self.dec(d)) for d in (23, 24)})
+        self.assertFalse(plan.neighbor_dates)
+        self.assertIn(self.dec(17), plan.monthly_rotation)
+
+    def test_dune_only_without_observations_uses_dune_anchor(self):
+        self.enable_movies()
+        self.cfg = dataclasses.replace(self.cfg, monthly_priority_movie_only=self.dune)
+        self.boot()
+        self.assertEqual(self.w._plan_scan(self.today).priority_dates, (self.dec(21),))
+        self.show(21, self.dune)
+        self.assertEqual(self.cycle_days()[0], self.dec(21))
+        self.assertEqual(self.w._plan_scan(self.today).priority_dates, (self.dec(22),))
+
     def test_shared_next_day_before_trigger_is_requested_once(self):
         self.enable_movies()
         for movie in (self.dune, self.avengers):

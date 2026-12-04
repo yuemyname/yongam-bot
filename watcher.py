@@ -659,6 +659,7 @@ class Config:
     monthly_priority_from: dt.date | None = None
     monthly_pin_movie_no: str = ""
     monthly_follow_movies: tuple[str, ...] = ()
+    monthly_priority_movie_only: str = ""
     monthly_extra_priority_date: dt.date | None = None
     private_dune_sweet: bool = False
     format_channel_mode: str = "off"
@@ -776,6 +777,9 @@ class Config:
 
         pin_movie = value("MONTHLY_PIN_MOVIE_NO")
         follow = tuple(dict.fromkeys(x.strip() for x in value("MONTHLY_FOLLOW_MOVIES").split(",") if x.strip()))
+        priority_only = value("MONTHLY_PRIORITY_MOVIE_ONLY")
+        if priority_only and priority_only not in (pin_movie, *follow):
+            raise ConfigurationError("MONTHLY_PRIORITY_MOVIE_ONLY에는 영화별 감시에 설정한 영화 번호를 입력하세요.")
         if pin_movie or follow:
             if (not value("MONTHLY_PRIORITY_DATE") or not pin_movie or not follow
                     or any(not re.fullmatch(r"[0-9]{1,20}", n) for n in (pin_movie, *follow))):
@@ -965,6 +969,7 @@ class Config:
             scan_mode=_parse_scan_mode(value("SCAN_MODE", DEFAULT_SCAN_MODE)),
             monthly_pin_movie_no=pin_movie,
             monthly_follow_movies=follow,
+            monthly_priority_movie_only=priority_only,
             monthly_priority_date=(_parse_date(pin, name="MONTHLY_PRIORITY_DATE")
                                    if (pin := value("MONTHLY_PRIORITY_DATE")) else None),
             monthly_priority_from=(_parse_date(first, name="MONTHLY_PRIORITY_FROM")
@@ -4407,7 +4412,14 @@ class Watcher(MovieWatcherMixin):
                             core_dates=tuple(day for day in priority if day in core),
                             neighbor_dates=tuple(neighbors), gap_assignments=tuple(gaps))
 
-        if len(targets) != 2:
+        # Narrow only the priority queue, not the observation history, movie
+        # picker, or routing of sitewide schedule results.
+        only = self.config.monthly_priority_movie_only
+        if only:
+            targets = tuple(t for t in targets if t[0] == only)
+            if not targets:
+                return plan("", ())
+        elif len(targets) != 2:
             return plan("", (self.config.monthly_priority_date, self.config.monthly_priority_from))
 
         opened, latest = self.state.opening_progress()
@@ -4417,9 +4429,9 @@ class Watcher(MovieWatcherMixin):
         # Freeze both leading dates for this tick when splicing in the sweep.
         core = cycle_core if cycle_core is not None else tuple(
             latest[number] + step if number in latest else anchor for number, anchor in targets)
-        (_, first), (_, second) = targets
         complete, checked, cursors = self.state.opening_scan_checkpoint()
-        if opened and not complete:
+        if not only and opened and not complete:
+            (_, first), (_, second) = targets
             # The triggering date is already confirmed. Check the other anchor, then
             # alternate offsets from the ORIGINAL anchors, not newly discovered maxima.
             batch = [second] + [anchor + offset * step for offset in range(1, 5)
@@ -4451,7 +4463,8 @@ class Watcher(MovieWatcherMixin):
                         break
             if len(gaps) == 2:
                 break
-        return plan("next" if opened else "independent", core, [d for _, d in gaps], gaps=gaps)
+        phase = "single" if only else ("next" if opened else "independent")
+        return plan(phase, core, [d for _, d in gaps], gaps=gaps)
 
     def _plan_scan(self, today: dt.date) -> ScanPlan:
         """Choose the dates to request this cycle.
@@ -7349,7 +7362,8 @@ class Watcher(MovieWatcherMixin):
                 self.logger.info("고정 상영일 포함 우선 조회 순서: %s", " → ".join(map(str, plan.priority_dates)))
             dates, plan = self._scan_until_next_pin(plan, errors, tally, cycle_started + self.config.poll_interval_seconds)
             if plan.opening_phase:
-                phase = {"independent": "영화별 독립 감시", "neighbors": "첫 오픈 주변 날짜", "next": "영화별 다음 날·빈 날짜"}
+                phase = {"independent": "영화별 독립 감시", "neighbors": "첫 오픈 주변 날짜",
+                         "next": "영화별 다음 날·빈 날짜", "single": "단일 영화 다음 날·빈 날짜"}
                 self.logger.info("영화 우선 감시: %s | 우선 시도 순서: %s", phase[plan.opening_phase],
                                  ", ".join(str(d) for d in dates if d in plan.priority_dates) or "-")
             self.logger.info("월간 연속 조회: 우선 %d일, 일반 %d일 시도, %d일 이월, 경과 %.1f초",
