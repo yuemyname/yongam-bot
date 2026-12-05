@@ -6040,6 +6040,7 @@ class Watcher(MovieWatcherMixin):
                 self._handle_movie_command(chat_id, chat_type, command, argument)
                 continue
             reply = ""
+            added = False
             signup_notice = "⏸ 현재 신규 구독을 잠시 중단했습니다."
             subscription_prompt = (
                 "알림을 받으려면 /start를 보내주세요."
@@ -6318,7 +6319,7 @@ class Watcher(MovieWatcherMixin):
                     reply = (public_welcome(self.state.language(chat_id), self.config) if added
                              else self._public_reply("/status", chat_id, ""))
                 else:
-                    reply, reply_markup = self._movie_start_reply(chat_id, chat_type)
+                    reply, reply_markup = self._movie_start_reply(chat_id, chat_type, new_subscription=added)
             else:
                 reply = self._public_reply(command, chat_id, reply)
             replies = (

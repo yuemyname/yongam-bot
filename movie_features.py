@@ -19,15 +19,18 @@ YONGSAN_CHANNELS = (
 )
 
 
-def channel_guide(lang, config):
+def channel_guide(lang, config, *, imax_in_intro=False):
     if config.site_no != "0013" or not config.opening_channel_id:
         return ""
     title = choose(lang, "📢 용산 특별관 채널", "📢 Yongsan cinema channels")
-    links = [f"{choose(lang, ko, en)} · {url}" for ko, en, url in YONGSAN_CHANNELS]
+    channels = YONGSAN_CHANNELS[1:] if imax_in_intro else YONGSAN_CHANNELS
+    links = [f"{choose(lang, ko, en)} · {url}" for ko, en, url in channels]
     if config.public_channels_paused:
         return "\n".join((title, *links, "", choose(lang,
             "현재 세 채널의 자동 알림은 잠시 쉬고 있어요. 개인 봇 알림은 그대로예요.",
             "Automatic alerts in all three channels are paused. Your personal bot alerts are unchanged.")))
+    if imax_in_intro:
+        return "\n".join((choose(lang, "📢 다른 용산 특별관 채널", "📢 Other Yongsan cinema channels"), *links))
     imax_note = choose(lang,
         "용아맥 채널에서는 영화를 따로 고를 수 없고, 용산 IMAX에서 예매가 열리는 모든 영화의 알림을 받아요. "
         "용아맥 채널에 먼저 게시하므로 개인 봇 알림보다 먼저 받아볼 수 있어요.",
@@ -40,6 +43,17 @@ def channel_guide(lang, config):
 
 def choose(lang, ko, en):
     return en if lang == "en" else ko
+
+
+def signup_imax_channel_intro(lang):
+    url = YONGSAN_CHANNELS[0][2]
+    return choose(lang,
+        f"📢 용아맥 예매 오픈을 더 빨리 알고 싶다면?\n\n용아맥 채널 바로가기: {url}\n"
+        "채널에는 용산 IMAX 예매 오픈 소식을 먼저 올려서 봇보다 알림을 빨리 받을 수 있어요.\n\n"
+        "채널은 모든 영화의 오픈 소식을 전해요. 원하는 영화만 골라 받고 싶다면 이 봇에서 아래 영화를 선택해 주세요. 🍿",
+        f"📢 Want to hear about Yongsan IMAX openings sooner?\n\nJoin the Yongsan IMAX channel: {url}\n"
+        "We post openings to the channel first, so its alerts may reach you before the bot’s.\n\n"
+        "The channel covers every film. If you only want alerts for certain movies, choose them below. 🍿")
 
 
 def coffee_reply(lang):
@@ -456,7 +470,7 @@ class MovieWatcherMixin:
         except self._telegram_error as exc:
             self.logger.warning("영화/언어 명령 응답 실패: %s", exc)
 
-    def _movie_start_reply(self, chat_id, chat_type):
+    def _movie_start_reply(self, chat_id, chat_type, *, new_subscription=False):
         """Open the cached movie picker without changing existing preferences."""
         lang = self.state.language(chat_id)
         if chat_type != "private":
@@ -485,11 +499,15 @@ class MovieWatcherMixin:
             mode_labels["seats"] = ("받지 않음 (취소표 중단)", "Off (seat alerts disabled)")
         intro += choose(lang, f"🔔 알림 종류: {mode_labels[mode][0]}\n\n",
                         f"🔔 Alerts: {mode_labels[mode][1]}\n\n")
+        promote_imax = bool(new_subscription and self.config.site_no == "0013"
+                            and self.config.opening_channel_id and not self.config.public_channels_paused)
+        if promote_imax:
+            intro += signup_imax_channel_intro(lang) + "\n\n"
         menu, markup = self._movie_menu(chat_id, include_notes=False)  # footer includes the shared notes
         footer = choose(lang,
             "\n\n/movies — 영화 선택 다시 열기\n/status — 현재 설정\n/mode — 알림 종류 선택\n/desc — 자세한 사용법\n/language — 한국어 / English",
             "\n\n/movies — Reopen movie selection\n/status — Current settings\n/mode — Choose alert types\n/desc — Full guide\n/language — 한국어 / English")
-        if notes := _public_service_notes(lang, self.config):
+        if notes := _public_service_notes(lang, self.config, imax_in_intro=promote_imax):
             footer += "\n\n" + notes
         if any((self.cgv_recovery_status_text(), self.seat_api_status_text(), self.telegram_send_status_text())):
             footer += choose(lang,
@@ -690,9 +708,9 @@ EN_SETTINGS = (
 )
 
 
-def _public_service_notes(lang, config):
+def _public_service_notes(lang, config, *, imax_in_intro=False):
     notes = []
-    if guide := channel_guide(lang, config):
+    if guide := channel_guide(lang, config, imax_in_intro=imax_in_intro):
         notes.append(guide)
     if config.open_only_mode:
         notes.append(choose(lang,
