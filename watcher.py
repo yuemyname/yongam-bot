@@ -37,7 +37,9 @@ from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 from cgv_header_probe import run_header_probe_once
 from cgv_wire_trace import WireHeaderTrace
 from cgv_public_matrix import run_matrix_once
-from movie_features import MovieStateMixin, MovieWatcherMixin, localize_alert, public_welcome
+from movie_features import (
+    MovieStateMixin, MovieWatcherMixin, coffee_reply, localize_alert, plain_message_reply, public_welcome,
+)
 from format_channels import FormatWorker, DedicatedSenders, formats as special_formats
 
 
@@ -5609,8 +5611,7 @@ class Watcher(MovieWatcherMixin):
         # way to know a person will see this.
         try:
             self._send_or_queue_reply(
-                "메시지를 운영자에게 전달했습니다. 답장이 늦을 수 있어요.\n"
-                "사용법은 /help, 설정은 /status 로 확인하실 수 있습니다.",
+                plain_message_reply(self.state.language(chat_id), self.config),
                 chat_id=chat_id,
             )
         except TelegramError as exc:
@@ -6040,6 +6041,7 @@ class Watcher(MovieWatcherMixin):
                 self._handle_movie_command(chat_id, chat_type, command, argument)
                 continue
             reply = ""
+            added = False
             signup_notice = "⏸ 현재 신규 구독을 잠시 중단했습니다."
             subscription_prompt = (
                 "알림을 받으려면 /start를 보내주세요."
@@ -6179,6 +6181,7 @@ class Watcher(MovieWatcherMixin):
             elif command == "/help":
                 reply = (
                     "🎬 CGV 용산 IMAX 알림 봇\n\n"
+                    "/coffee - 개발자에게 커피 후원\n"
                     "/start - 알림 구독\n"
                     "/stop - 알림 해지\n"
                     "/status - 현재 구독 및 설정 확인\n"
@@ -6202,7 +6205,6 @@ class Watcher(MovieWatcherMixin):
                     "/count_2 - 2석 이상 남았을 때만 받기\n"
                     "/desc - 봇 설명과 사용 방법\n"
                     "/developer - 개발자 인스타그램 문의\n"
-                    "/coffee - 개발자에게 커피 후원\n"
                     "/help - 전체 명령어 보기\n\n"
                     "/mode · /day · /date · /time · /seat · /count 는 선택 사항입니다.\n"
                     f"{'잔여좌석은 명당만, 신규 오픈은 좌석 제한 없이 받습니다.' if self.config.seat_alert_sweet_only else '그대로 두시면 모든 알림을 받습니다.'}\n"
@@ -6293,12 +6295,7 @@ class Watcher(MovieWatcherMixin):
                     "CGV 공식 고객센터가 아닌, 용아맥 알림 봇 개발자의 계정입니다."
                 )
             elif command in {"/coffee", "/donate"}:
-                reply = (
-                    "☕ 개발자에게 커피 한 잔 후원하기\n\n"
-                    "용아맥 알림 봇이 도움이 되었다면 Buy Me a Coffee에서 후원할 수 있어요.\n"
-                    "https://example.invalid/coffee\n\n"
-                    "후원 여부와 관계없이 모든 알림 기능은 동일하게 제공됩니다."
-                )
+                reply = coffee_reply("ko")
             else:
                 reply = "사용 가능한 명령어를 보려면 /help를 보내주세요."
 
@@ -6323,7 +6320,7 @@ class Watcher(MovieWatcherMixin):
                     reply = (public_welcome(self.state.language(chat_id), self.config) if added
                              else self._public_reply("/status", chat_id, ""))
                 else:
-                    reply, reply_markup = self._movie_start_reply(chat_id, chat_type)
+                    reply, reply_markup = self._movie_start_reply(chat_id, chat_type, new_subscription=added)
             else:
                 reply = self._public_reply(command, chat_id, reply)
             replies = (
@@ -6379,12 +6376,12 @@ class Watcher(MovieWatcherMixin):
                 "매진·좌석 수 미확인 회차도 신규이면 알립니다.\n"
                 "좌석 수는 일정 응답에 포함된 값만 표시하며 좌석 번호는 조회하지 않습니다.\n"
                 "기존 '잔여좌석만' 구독자는 /mode_open으로 바꾸면 신규 알림을 받습니다.\n\n"
-                "/start - 알림 구독\n/stop - 알림 해지\n/status - 현재 구독 및 설정\n"
+                "/coffee - 개발자에게 커피 후원\n/start - 알림 구독\n/stop - 알림 해지\n/status - 현재 구독 및 설정\n"
                 "/mode - 현재 알림 설정\n/mode_open - 신규 예매 오픈 받기\n"
                 "/day - 알림 상영일 선택\n/day_all - 모든 요일\n/day_weekend - 토·일 상영분\n"
                 "/desc - 봇 설명과 사용 방법\n"
                 "/developer - 개발자 인스타그램 문의\n"
-                "/coffee - 개발자에게 커피 후원\n/help - 명령어 보기"
+                "/help - 명령어 보기"
             )
         return reply
 

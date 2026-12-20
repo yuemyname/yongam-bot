@@ -3968,7 +3968,34 @@ class WatcherIntegrationTests(unittest.TestCase):
             # Silence would read as the bot being broken.
             acks = [text for chat, text in sent if chat == "7061234567"]
             self.assertEqual(len(acks), 1)
-            self.assertIn("운영자에게 전달했습니다", acks[0])
+            self.assertIn("자동 안내", acks[0])
+            self.assertIn("AI가 아니라 운영자가 직접 읽어요", acks[0])
+            self.assertIn("알림 설정은 바뀌지 않아요", acks[0])
+            self.assertIn("/status ", acks[0])
+            self.assertIn("/help ", acks[0])
+            self.assertNotIn("/movies", acks[0])
+
+    def test_plain_message_guides_movie_selection_in_the_senders_language(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            watcher, sent = self._forwarding_watcher(temporary, "forward-language")
+            watcher.config = dataclasses.replace(
+                watcher.config, multi_movie_enabled=True, open_only_mode=True,
+                movie_selection_optional=True,
+            )
+            chat = "7061234567"
+            operator = str(watcher.config.telegram_chat_id)
+            request = "1월 6일 듄 알림 설정해줘"
+            for update, lang, phrase in ((1, "ko", "직접 설정해 주세요"), (2, "en", "A human operator")):
+                watcher.state.set_language(chat, lang)
+                sent.clear()
+                self._incoming(watcher, chat, request, update)
+                self.assertEqual([recipient for recipient, _ in sent], [operator, chat])
+                self.assertIn(request, sent[0][1])
+                reply = sent[1][1]
+                self.assertIn(phrase, reply)
+                for command in ("/movies", "/day", "/status", "/help"):
+                    self.assertIn(f"\n{command} ", reply)
+                self.assertNotIn("/date", reply)
 
     def test_a_non_subscriber_message_is_marked_as_such(self):
         with tempfile.TemporaryDirectory() as temporary:

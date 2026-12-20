@@ -86,6 +86,42 @@ class OnboardingWelcomeTests(unittest.TestCase):
         self.assertNotIn('welcome_pending', self.watcher.state.data['subscribers'][self.CHAT])
         self.assertEqual([r['category'] for _, r in self.pending()], ['movie_summary'] * 2)
 
+    def test_channel_invitation_precedes_picker_only_on_successful_new_signup(self):
+        self.config = dataclasses.replace(self.config, movie_selection_required=False,
+            open_only_mode=True, opening_channel_id="-1001234567890")
+        self.watcher = self.restart()
+        for lang, chat, command, headline, picker in (
+                ("ko", self.CHAT, "/start", "용아맥 예매 오픈을 더 빨리 알고 싶다면?", "🎬 알림 받을 영화 선택"),
+                ("en", "12346", "/subscribe", "Want to hear about Yongsan IMAX openings sooner?", "🎬 Choose movies")):
+            self.watcher.state.set_language(chat, lang)
+            self.command(command, chat)
+            self.watcher.telegram.send_message.assert_called_once()
+            sent = self.watcher.telegram.send_message.call_args
+            text = sent.args[0]
+            url = "https://t.me/cgvimax"
+            self.assertLess(text.index(headline), text.index(url))
+            self.assertLess(text.index(url), text.index(picker))
+            self.assertIn("채널은 모든 영화" if lang == "ko" else "The channel covers every film", text)
+            self.assertEqual(text.count(url), 1)
+            self.assertIn("https://t.me/cgv4dx", text)
+            self.assertIn("https://t.me/cgvscreenx", text)
+            self.assertLessEqual(len(text.encode("utf-16-le")) // 2, 4096)
+            self.assertTrue(any("callback_data" in b for row in sent.kwargs["reply_markup"]["inline_keyboard"] for b in row))
+            self.command("/start", chat)
+            repeated = self.watcher.telegram.send_message.call_args.args[0]
+            self.assertNotIn(headline, repeated)
+            self.assertLess(repeated.index(picker), repeated.index(url))
+        self.watcher.cgv.fetch_date.assert_not_called()
+
+    def test_paused_channel_is_not_promoted_on_signup(self):
+        self.config = dataclasses.replace(self.config, opening_channel_id="-1001234567890")
+        (self.config.project_dir / "public-channels.paused").touch()
+        self.watcher = self.restart()
+        self.command()
+        text = self.watcher.telegram.send_message.call_args.args[0]
+        self.assertNotIn("더 빨리 알고 싶다면?", text)
+        self.assertIn("자동 알림은 잠시 쉬고 있어요", text)
+
     def test_legacy_subscriber_is_not_marked_new_on_start(self):
         chat = self.config.telegram_chat_id
         before = self.watcher.state.selected_movies(chat)

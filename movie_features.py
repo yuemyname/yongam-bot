@@ -19,15 +19,18 @@ YONGSAN_CHANNELS = (
 )
 
 
-def channel_guide(lang, config):
+def channel_guide(lang, config, *, imax_in_intro=False):
     if config.site_no != "0013" or not config.opening_channel_id:
         return ""
     title = choose(lang, "📢 용산 특별관 채널", "📢 Yongsan cinema channels")
-    links = [f"{choose(lang, ko, en)} · {url}" for ko, en, url in YONGSAN_CHANNELS]
+    channels = YONGSAN_CHANNELS[1:] if imax_in_intro else YONGSAN_CHANNELS
+    links = [f"{choose(lang, ko, en)} · {url}" for ko, en, url in channels]
     if config.public_channels_paused:
         return "\n".join((title, *links, "", choose(lang,
             "현재 세 채널의 자동 알림은 잠시 쉬고 있어요. 개인 봇 알림은 그대로예요.",
             "Automatic alerts in all three channels are paused. Your personal bot alerts are unchanged.")))
+    if imax_in_intro:
+        return "\n".join((choose(lang, "📢 다른 용산 특별관 채널", "📢 Other Yongsan cinema channels"), *links))
     imax_note = choose(lang,
         "용아맥 채널에서는 영화를 따로 고를 수 없고, 용산 IMAX에서 예매가 열리는 모든 영화의 알림을 받아요. "
         "용아맥 채널에 먼저 게시하므로 개인 봇 알림보다 먼저 받아볼 수 있어요.",
@@ -40,6 +43,45 @@ def channel_guide(lang, config):
 
 def choose(lang, ko, en):
     return en if lang == "en" else ko
+
+
+def plain_message_reply(lang, config):
+    notice = choose(lang,
+        "💬 자동 안내\n\n"
+        "보내주신 메시지는 AI가 아니라 운영자가 직접 읽어요. 답장이 늦을 수 있어요.\n\n"
+        "메시지로 요청하셔도 알림 설정은 바뀌지 않아요. 아래 명령어를 눌러 직접 설정해 주세요 😊",
+        "💬 Automatic reply\n\n"
+        "A human operator reads your messages, not an AI chatbot. Replies may take a while.\n\n"
+        "Sending a message won’t change your alerts. Tap a command below to set them up yourself.")
+    commands = []
+    if config.multi_movie_enabled and not config.all_imax_movies:
+        commands.append(choose(lang, "/movies — 영화 선택", "/movies — Choose movies"))
+    commands.extend((
+        choose(lang, "/day — 상영 요일 설정", "/day — Choose show days"),
+        choose(lang, "/status — 현재 설정 확인", "/status — Check your settings"),
+        choose(lang, "/help — 전체 명령어 보기", "/help — See all commands"),
+    ))
+    return notice + "\n\n" + "\n".join(commands)
+
+
+def signup_imax_channel_intro(lang):
+    url = YONGSAN_CHANNELS[0][2]
+    return choose(lang,
+        f"📢 용아맥 예매 오픈을 더 빨리 알고 싶다면?\n\n용아맥 채널 바로가기: {url}\n"
+        "채널에는 용산 IMAX 예매 오픈 소식을 먼저 올려서 봇보다 알림을 빨리 받을 수 있어요.\n\n"
+        "채널은 모든 영화의 오픈 소식을 전해요. 원하는 영화만 골라 받고 싶다면 이 봇에서 아래 영화를 선택해 주세요. 🍿",
+        f"📢 Want to hear about Yongsan IMAX openings sooner?\n\nJoin the Yongsan IMAX channel: {url}\n"
+        "We post openings to the channel first, so its alerts may reach you before the bot’s.\n\n"
+        "The channel covers every film. If you only want alerts for certain movies, choose them below. 🍿")
+
+
+def coffee_reply(lang):
+    title = choose(lang, "☕ 개발자에게 커피 한 잔 후원하기", "☕ Buy the developer a coffee")
+    kakao = choose(lang, "카카오페이", "Kakao Pay")
+    note = choose(lang, "후원 여부와 관계없이 모든 알림 기능은 동일하게 제공됩니다.",
+                  "All alerts are available regardless of donations.")
+    return (f"{title}\n\n{kakao}: https://example.invalid/kakaopay\n"
+            f"Buy Me a Coffee: https://example.invalid/coffee\n\n{note}")
 
 
 def optional_movie_rule(lang):
@@ -447,7 +489,7 @@ class MovieWatcherMixin:
         except self._telegram_error as exc:
             self.logger.warning("영화/언어 명령 응답 실패: %s", exc)
 
-    def _movie_start_reply(self, chat_id, chat_type):
+    def _movie_start_reply(self, chat_id, chat_type, *, new_subscription=False):
         """Open the cached movie picker without changing existing preferences."""
         lang = self.state.language(chat_id)
         if chat_type != "private":
@@ -476,11 +518,15 @@ class MovieWatcherMixin:
             mode_labels["seats"] = ("받지 않음 (취소표 중단)", "Off (seat alerts disabled)")
         intro += choose(lang, f"🔔 알림 종류: {mode_labels[mode][0]}\n\n",
                         f"🔔 Alerts: {mode_labels[mode][1]}\n\n")
+        promote_imax = bool(new_subscription and self.config.site_no == "0013"
+                            and self.config.opening_channel_id and not self.config.public_channels_paused)
+        if promote_imax:
+            intro += signup_imax_channel_intro(lang) + "\n\n"
         menu, markup = self._movie_menu(chat_id, include_notes=False)  # footer includes the shared notes
         footer = choose(lang,
             "\n\n/movies — 영화 선택 다시 열기\n/status — 현재 설정\n/mode — 알림 종류 선택\n/desc — 자세한 사용법\n/language — 한국어 / English",
             "\n\n/movies — Reopen movie selection\n/status — Current settings\n/mode — Choose alert types\n/desc — Full guide\n/language — 한국어 / English")
-        if notes := _public_service_notes(lang, self.config):
+        if notes := _public_service_notes(lang, self.config, imax_in_intro=promote_imax):
             footer += "\n\n" + notes
         if any((self.cgv_recovery_status_text(), self.seat_api_status_text(), self.telegram_send_status_text())):
             footer += choose(lang,
@@ -649,8 +695,10 @@ class MovieWatcherMixin:
             return original
         if command in {"/stop", "/unsubscribe"}:
             return "🔕 Unsubscribed. /start to subscribe again.\n/language — Language" + ("\nNew subscriptions are currently closed." if not self.config.new_subscriptions_enabled else "")
-        if command in {"/developer", "/coffee", "/donate"}:
-            return ("💬 Developer contact (not CGV support)\nhttps://example.invalid/contact" if command == "/developer" else "☕ Support the developer on Buy Me a Coffee\nhttps://example.invalid/coffee\nAll alerts are available regardless of donations.")
+        if command == "/developer":
+            return "💬 Developer contact (not CGV support)\nhttps://example.invalid/contact"
+        if command in {"/coffee", "/donate"}:
+            return coffee_reply(lang)
         if re.fullmatch(r"/(mode.*|alert|day.*|date.*|time.*|seat.*|count.*)", command):
             if not self.state.is_subscribed(chat_id):
                 return "Please subscribe with /start first."
@@ -679,9 +727,9 @@ EN_SETTINGS = (
 )
 
 
-def _public_service_notes(lang, config):
+def _public_service_notes(lang, config, *, imax_in_intro=False):
     notes = []
-    if guide := channel_guide(lang, config):
+    if guide := channel_guide(lang, config, imax_in_intro=imax_in_intro):
         notes.append(guide)
     if config.open_only_mode:
         notes.append(choose(lang,
@@ -697,6 +745,7 @@ def _public_service_notes(lang, config):
 def public_help(lang, config):
     """A compact command index, not the detailed /desc walkthrough."""
     commands = [
+        ("coffee", "개발자에게 커피 후원", "Buy the developer a coffee"),
         ("start", "알림 구독·영화 선택" if config.multi_movie_enabled and not config.all_imax_movies else "알림 구독",
          "Subscribe / choose movies" if config.multi_movie_enabled and not config.all_imax_movies else "Subscribe"),
         ("stop", "알림 해지", "Unsubscribe"),
@@ -712,7 +761,7 @@ def public_help(lang, config):
         ("seat_sweet", "명당 좌석", "Sweet spots"),
         ("count", "최소 좌석 수", "Minimum seats"), ("count_1", "1석 이상", "At least 1"), ("count_2", "2석 이상", "At least 2"),
         ("desc", "봇 설명과 사용법", "About and usage"), ("developer", "개발자 인스타그램 문의", "Contact developer"),
-        ("coffee", "개발자 커피 후원", "Support developer"), ("help", "전체 명령어", "All commands")]
+        ("help", "전체 명령어", "All commands")]
     if not config.multi_movie_enabled or config.all_imax_movies:
         commands = [entry for entry in commands if entry[0] != "movies"]
     if config.open_only_mode:
