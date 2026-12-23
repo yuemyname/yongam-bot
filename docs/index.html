@@ -3,77 +3,25 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>CGV 용산 IMAX(용아맥) 예매 오픈 및 취소표 알리미 봇 - yongam-bot</title>
-<meta name="description" content="CGV 용산아이파크몰 IMAX의 예매 오픈과 취소표 좌석을 텔레그램으로 실시간 알림 받아보세요. 명당 구역 설정, 주말 알림 필터링 기능을 제공하는 비공식 용아맥 알리미 봇 yongam-bot입니다.">
+<title>용아맥 알리미 | CGV 용산 IMAX 예매 오픈 알림</title>
+<meta name="description" content="CGV 용산아이파크몰 IMAX 예매가 열리면 텔레그램으로 알림을 받으세요. 원하는 영화와 요일을 선택하는 방법을 안내합니다.">
 <meta name="keywords" content="용아맥 알람, 용아맥 알림, 용아맥 알리미, 용산 IMAX 알리미, CGV 취소표 알림, yongam bot, yongam-bot, 텔레그램 CGV 봇">
 <meta name="robots" content="index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1">
 <meta name="google-site-verification" content="xi2qah9DEok-_WdHGy7GFjx_NSukb-FEYTd-zCsiy5A">
 <link rel="canonical" href="https://yuemyname.github.io/yongam-bot/">
 <link rel="sitemap" type="application/xml" title="Sitemap" href="https://yuemyname.github.io/yongam-bot/sitemap.xml">
 <meta property="og:type" content="website">
-<meta property="og:site_name" content="용아맥 취소표 알림 봇">
-<meta property="og:title" content="용아맥 예매 오픈 &amp; 취소표 텔레그램 알리미 (yongam-bot)">
-<meta property="og:description" content="용산 IMAX 명당 좌석을 빠르게 확인하는 방법! 텔레그램 @yongambot에서 예매 오픈과 취소표 알림을 받아보세요.">
+<meta property="og:site_name" content="용아맥 알리미">
+<meta property="og:title" content="용아맥 알리미">
+<meta property="og:description" content="원하는 영화와 요일을 골라 용산 IMAX 예매 오픈 소식을 받아보세요.">
 <meta property="og:url" content="https://yuemyname.github.io/yongam-bot/">
 <meta property="og:locale" content="ko_KR">
 <meta name="twitter:card" content="summary">
 <script type="application/ld+json">
-{
-  "@context": "https://schema.org",
-  "@type": "WebSite",
-  "name": "용아맥 취소표 알림 봇",
-  "alternateName": ["yongam-bot", "CGV 용산 IMAX 예매 오픈·취소표 텔레그램 알리미"],
-  "url": "https://yuemyname.github.io/yongam-bot/",
-  "inLanguage": "ko-KR",
-  "description": "CGV 용산아이파크몰 IMAX의 예매 오픈과 취소표를 텔레그램으로 알려주는 무료 알림 봇입니다."
-}
+{"@context":"https://schema.org","@type":"SoftwareApplication","name":"용아맥 알리미","alternateName":"yongam-bot","applicationCategory":"UtilitiesApplication","operatingSystem":"Telegram","url":"https://yuemyname.github.io/yongam-bot/","installUrl":"https://t.me/yongambot","inLanguage":"ko","offers":{"@type":"Offer","price":"0","priceCurrency":"KRW"}}
 </script>
 <script type="application/ld+json">
-{
-  "@context": "https://schema.org",
-  "@type": "SoftwareApplication",
-  "name": "용아맥 취소표 알림 봇",
-  "alternateName": "yongam-bot",
-  "applicationCategory": "UtilitiesApplication",
-  "operatingSystem": "Telegram",
-  "url": "https://yuemyname.github.io/yongam-bot/",
-  "installUrl": "https://t.me/yongambot",
-  "inLanguage": "ko",
-  "description": "CGV 용산아이파크몰 IMAX의 예매 오픈과 취소표를 약 2분 주기로 확인해 텔레그램으로 알려주는 비공식 알림 봇입니다.",
-  "offers": { "@type": "Offer", "price": "0", "priceCurrency": "KRW" }
-}
-</script>
-<script type="application/ld+json">
-{
-  "@context": "https://schema.org",
-  "@type": "FAQPage",
-  "mainEntity": [
-    {
-      "@type": "Question",
-      "name": "용아맥 취소표는 어떻게 잡나요?",
-      "acceptedAnswer": {
-        "@type": "Answer",
-        "text": "매진된 회차라도 예매 취소가 나오면 좌석이 다시 풀립니다. 이 봇은 CGV 공개 예매 정보를 약 2분마다 확인해 예매 가능한 좌석이 생기면 텔레그램으로 알려줍니다. 알림에는 상영일, 시작시간, 남은 좌석 수와 위치, 예매 링크가 들어갑니다."
-      }
-    },
-    {
-      "@type": "Question",
-      "name": "무료인가요? 로그인이 필요한가요?",
-      "acceptedAnswer": {
-        "@type": "Answer",
-        "text": "무료입니다. CGV 로그인 정보나 쿠키는 요구하지도 저장하지도 않습니다. 텔레그램에서 봇을 열고 /start를 보내면 바로 구독됩니다."
-      }
-    },
-    {
-      "@type": "Question",
-      "name": "예매도 대신 해주나요?",
-      "acceptedAnswer": {
-        "@type": "Answer",
-        "text": "아니요. 자동 예매나 좌석 선점 기능은 없습니다. 알림만 보내드리며 예매는 직접 하셔야 합니다."
-      }
-    }
-  ]
-}
+{"@context": "https://schema.org", "@type": "WebSite", "name": "용아맥 알리미", "url": "https://yuemyname.github.io/yongam-bot/", "inLanguage": "ko-KR"}
 </script>
 <style>
   :root {
@@ -126,99 +74,52 @@
     margin-top: 4rem; padding-top: 1.5rem; border-top: 1px solid var(--line);
     color: var(--muted); font-size: .875rem;
   }
+  @media(prefers-color-scheme:dark){.cta{color:#101827}}
+  .wrap {overflow-wrap:anywhere}
+  .eyebrow {color:var(--muted);font-size:.84rem;letter-spacing:.06em;font-weight:650}
+  summary{cursor:pointer;font-weight:600}
+  details{padding:1rem 0;border-bottom:1px solid var(--line)}
+  .cta{background:#145cc4;color:white}
+  @media(max-width:480px){.wrap{padding-top:1.75rem}h1{font-size:1.65rem}.cta{width:100%;text-align:center}}
 </style>
 </head>
 <body>
-<div class="wrap">
-
-<h1>용아맥 예매 오픈·취소표 알림 봇</h1>
-<p class="card"><strong>용산 IMAX 신규 오픈 알림</strong><br>
-  기본은 모든 영화입니다. <code>/movies</code>에서 영화를 선택하면 해당 영화만, 모두 해제하면 다시 모든 영화의 신규 오픈을 받습니다.
-  실제 운영 상태는 봇의 <code>/status</code>와 <code>/desc</code>에서 확인해주세요.</p>
-<p class="lead">
-  CGV 용산아이파크몰 IMAX의 <strong>예매 오픈</strong>과 <strong>취소표</strong>를
-  확인해 텔레그램으로 알려드립니다. 지정한 두 상영일을 매분 먼저 확인하고, 남는 시간에는 오래 확인하지 않은 날짜부터 이어서 봅니다. 무료이고, CGV 로그인은 필요 없습니다.
-</p>
-
-<p><a class="cta" href="https://t.me/yongambot">텔레그램에서 열기 → @yongambot</a></p>
-<p class="note"><code>/start</code>로 구독하면 바로 신규 오픈 알림을 받습니다. 현재 취소표 조회와 알림은 중단되어 있습니다.</p>
-
-<h2>매진된 회차, 계속 새로고침하고 계신가요</h2>
-<p>
-  용아맥은 인기 회차가 순식간에 매진됩니다. 그런데 매진이라고 끝이 아닙니다.
-  예매를 취소하는 사람이 늘 있고, 그 좌석은 다시 풀립니다.
-  문제는 <strong>언제 풀릴지 아무도 모른다</strong>는 것입니다.
-</p>
-<p>
-  이 봇이 대신 지켜봅니다. 예매 가능한 자리가 생기면 그 자리가 남아 있는 동안
-  텔레그램으로 알려드립니다. 새 상영일이 열릴 때도 바로 알려드립니다.
-</p>
-
-<h2>어떤 알림이 오나요</h2>
-
-<h3>🎟️ 예매 오픈 알림</h3>
-<p>처음 보는 상영일·시작시간이 나타나면 날짜별로 모아서 보냅니다. 매진 상태로 열린 회차도 알려드립니다.</p>
-<pre><code>🎟️ CGV 예매 오픈 감지
-📅 상영일: 2026-08-26 (수)
-영화: 오디세이
-극장: 용산아이파크몰
-
-• 상영 시작시간 11:00 — 624/624석
-• 상영 시작시간 14:30 — 624/624석
-• 상영 시작시간 18:00 — 0/624석 (매진 · 취소표 나오면 알림)</code></pre>
-
-<h3>💺 예매 가능 좌석 알림 (취소표)</h3>
-<p>예매할 수 있는 자리가 있으면 알려드립니다. 좌석의 행과 번호까지 나옵니다.</p>
-<pre><code>💺 CGV 예매 가능 좌석
-📅 상영일: 2026-08-26 (수)
-상영 시작시간: 18:00
-잔여좌석/총좌석: 4/624석 (이전 2/624석)
-A열 제외 예매 가능: 2석 → 4석
-A열 제외 잔여 좌석: H20~21 / J7</code></pre>
-
-<h2>알림이 너무 많다면</h2>
-<p>기본값 그대로 두셔도 됩니다. 줄이고 싶을 때만 아래 명령을 쓰세요.</p>
-<table>
-  <tr><th>명령어</th><th>기능</th></tr>
-  <tr><td><code>/language</code></td><td>한국어 / English 선택 및 저장</td></tr>
-  <tr><td><code>/mode_open</code></td><td>새 회차 오픈 알림만 받기</td></tr>
-  <tr><td><code>/day_weekend</code></td><td>토·일 상영분만 받기 (상영일 기준)</td></tr>
-  <tr><td><code>/seat_sweet</code></td><td>중앙 명당 구역에 자리가 있을 때만 받기</td></tr>
-  <tr><td><code>/count_2</code></td><td>2석 이상 남아 있을 때만 받기 (둘이 볼 자리)</td></tr>
-  <tr><td><code>/stop</code></td><td>알림 해지</td></tr>
-</table>
-<p class="note">맨 앞줄 A열은 기본적으로 알림에서 제외합니다.</p>
-
+<main class="wrap">
+<p class="eyebrow">용아맥 알리미 · 비공식 텔레그램 봇</p>
+<h1>용산 IMAX 예매가 열리면<br>텔레그램으로 알려드려요</h1>
+<p class="lead">CGV 용산아이파크몰에서 보고 싶은 영화와 요일을 골라 보세요. 새 회차가 열리면 상영일과 시작 시간, 예매 링크를 보내드려요.</p>
+<a class="cta" href="https://t.me/yongambot">텔레그램에서 시작하기 ↗</a>
+<p class="note">무료로 이용할 수 있어요. 구독할 때 CGV 로그인이 필요 없어요.</p>
+<p class="card"><strong>현재는 신규 오픈 알림만 보내요.</strong><br>취소표 조회와 알림은 잠시 중단했어요. 이전에 잔여좌석만 선택했다면 <code>/mode_open</code>을 보내 주세요.</p>
+<h2>원하는 회차만 받아보기</h2>
+<ol>
+<li>텔레그램에서 <a href="https://t.me/yongambot">@yongambot</a>을 열고 <code>/start</code>를 보내세요.</li>
+<li>기본 설정은 모든 용산 IMAX 영화예요. 원하는 영화만 받으려면 <code>/movies</code>에서 제목을 선택하세요.</li>
+<li>토요일과 일요일에 상영하는 회차만 보려면 <code>/day_weekend</code>를 보내세요. 알림이 오는 요일과는 달라요.</li>
+<li><code>/status</code>로 구독 상태와 설정을 확인하세요.</li>
+</ol>
+<h2>알림은 이렇게 와요</h2>
+<div class="card"><strong>🎟️ CGV 예매 오픈 감지</strong><br>용산아이파크몰 IMAX · 오디세이<br>8월 26일 수요일<br>11:00 · 14:30 · 18:00</div>
+<p class="note">이해를 돕기 위한 예시예요. 예매 링크를 열고 영화와 상영관, 날짜와 시간을 다시 확인한 뒤 직접 예매하세요.</p>
+<h2>자주 쓰는 명령어</h2>
+<table><thead><tr><th scope="col">명령어</th><th scope="col">사용 방법</th></tr></thead>
+<tbody>
+<tr><td><code>/movies</code></td><td>전체 영화, 개별 영화 또는 수신 안 함 선택</td></tr>
+<tr><td><code>/day_all</code></td><td>모든 요일의 상영분 받기</td></tr>
+<tr><td><code>/language</code></td><td>한국어 또는 영어 선택</td></tr>
+<tr><td><code>/help</code></td><td>명령어 목록 보기</td></tr>
+<tr><td><code>/desc</code></td><td>자세한 사용법 보기</td></tr>
+<tr><td><code>/stop</code></td><td>구독 해지</td></tr>
+</tbody></table>
+<h2>채널에서 전체 소식 받기</h2>
+<p><a href="https://t.me/cgvimax">용아맥 IMAX</a> · <a href="https://t.me/cgv4dx">용포디 4DX</a> · <a href="https://t.me/cgvscreenx">용스엑 SCREENX</a></p>
+<p>채널은 영화별 필터 없이 소식을 전해요. 개인 봇과 채널을 함께 이용하면 같은 회차의 알림을 두 곳에서 받을 수 있어요.</p>
 <h2>자주 묻는 질문</h2>
-
-<h3>무료인가요?</h3>
-<p>네. 후원 여부와 관계없이 모든 기능이 동일합니다.</p>
-
-<h3>CGV 로그인 정보가 필요한가요?</h3>
-<p>아니요. CGV 아이디, 비밀번호, 쿠키는 <strong>요구하지도 저장하지도 않습니다.</strong> 공개된 예매 정보만 봅니다.</p>
-
-<h3>예매도 대신 해주나요?</h3>
-<p>아니요. 자동 예매나 좌석 선점 기능은 <strong>없습니다.</strong> 알림만 보내드리고, 예매는 직접 하셔야 합니다.</p>
-
-<h3>어떤 정보를 저장하나요?</h3>
-<p>텔레그램 채팅 ID, 구독 정보와 알림 설정을 저장합니다. <code>/stop</code>은 구독을 해지하고 남은 대기 알림은 발송 대상에서 제외합니다. 선택한 언어는 다음 이용을 위해 별도로 유지하며, 운영 로그와 백업은 즉시 삭제되지 않습니다.</p>
-
-<h3>공식 CGV 서비스인가요?</h3>
-<p>아닙니다. 개인이 만든 비공식 알림 봇입니다. CGV가 예매 정보 제공 방식을 바꾸면 조회가 일시적으로 실패할 수 있습니다.</p>
-
-<div class="card">
-  <p style="margin:0"><strong>지금 시작하기</strong><br>
-  텔레그램에서 <a href="https://t.me/yongambot">@yongambot</a>을 열고 <code>/start</code>를 보내세요.</p>
-</div>
-
-<footer>
-  <p>
-    비공식 개인 프로젝트입니다 ·
-    <a href="https://github.com/yuemyname/yongam-bot">소스 코드 (GitHub)</a> ·
-    <a href="https://github.com/yuemyname/yongam-bot/blob/main/docs/alert-flow.md">알림 판정 방식</a>
-  </p>
-</footer>
-
-</div>
+<details><summary>알림이 왔는데 이미 매진됐어요.</summary><p>새 회차가 열렸을 때 이미 매진된 경우도 알려드려요. 조회와 전송 사이에 좌석이 바뀔 수 있어요. 자동 예매나 좌석 선점 기능은 <strong>없습니다.</strong></p></details>
+<details><summary>왜 알림이 오지 않나요?</summary><p><code>/status</code>에서 구독 상태와 영화, 요일을 확인하세요. CGV의 정보 변경이나 통신 문제로 알림이 늦거나 누락될 수 있어요. 신규 구독이 일시 중단되면 <code>/start</code>에 안내가 표시돼요.</p></details>
+<details><summary>어떤 정보를 저장하나요?</summary><p>알림 발송을 위해 텔레그램 채팅 ID, 채팅 유형, 표시 이름, 구독 시각과 알림 설정을 저장해요. CGV 로그인 정보와 쿠키는 요구하지도 저장하지도 않습니다. 구독을 해지해도 언어 설정은 남고 운영 로그와 백업은 즉시 삭제되지 않아요.</p></details>
+<details><summary>문의는 어떻게 하나요?</summary><p>봇에 명령어 외의 메시지를 보내면 운영자가 읽을 수 있어요. 연락처나 결제 정보는 보내지 마세요. CGV 예매와 환불은 CGV 고객센터에 문의하세요.</p></details>
+<footer>CGV와 제휴하지 않은 개인 프로젝트입니다. <a href="https://github.com/yuemyname/yongam-bot/blob/main/docs/overview.md">프로젝트 소개와 기술 구성</a></footer>
+</main>
 </body>
 </html>

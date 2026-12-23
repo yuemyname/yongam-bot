@@ -38,7 +38,7 @@ from cgv_header_probe import run_header_probe_once
 from cgv_wire_trace import WireHeaderTrace
 from cgv_public_matrix import run_matrix_once
 from movie_features import (
-    MovieStateMixin, MovieWatcherMixin, coffee_reply, localize_alert, plain_message_reply, public_welcome,
+    MovieStateMixin, MovieWatcherMixin, coffee_reply, developer_reply, localize_alert, plain_message_reply, public_welcome,
 )
 from format_channels import FormatWorker, DedicatedSenders, formats as special_formats
 
@@ -667,6 +667,9 @@ class Config:
     format_channel_mode: str = "off"
     channel_4dx: str = ""
     channel_screenx: str = ""
+    developer_url: str = ""
+    kakao_pay_url: str = ""
+    coffee_url: str = ""
 
     @property
     def public_channels_paused(self) -> bool:
@@ -710,6 +713,13 @@ class Config:
 
         def value(name: str, default: str = "") -> str:
             return os.environ.get(name, file_values.get(name, default)).strip()
+
+        def public_link(url: str) -> str:
+            if not url:
+                return ""
+            if len(url) > 1024 or not re.fullmatch(r"https://[^\s/\\@?#:]+(?:/[^\s\\]*)?", url):
+                raise ConfigurationError("문의 및 후원 주소는 HTTPS 공개 링크를 입력하세요.")
+            return url
 
         token = value("TELEGRAM_BOT_TOKEN")
         chat_id = value("TELEGRAM_CHAT_ID")
@@ -852,6 +862,9 @@ class Config:
             open_only_mode=open_only_mode,
             private_dune_sweet=private_dune,
             format_channel_mode=format_mode, channel_4dx=fx, channel_screenx=sx,
+            developer_url=public_link(value("DEVELOPER_URL")),
+            kakao_pay_url=public_link(value("KAKAO_PAY_URL")),
+            coffee_url=public_link(value("COFFEE_URL")),
             telegram_bot_token=token,
             telegram_chat_id=chat_id,
             opening_channel_id=opening_channel_id,
@@ -6287,15 +6300,9 @@ class Watcher(MovieWatcherMixin):
                     "• /help — 전체 명령어 보기"
                 )
             elif command == "/developer":
-                reply = (
-                    "💬 개발자에게 문의하기\n\n"
-                    "문의·오류 제보·의견은 아래 인스타그램 프로필에서 DM으로 보내주세요.\n"
-                    "인스타그램: example_contact\n"
-                    "https://example.invalid/contact\n\n"
-                    "CGV 공식 고객센터가 아닌, 용아맥 알림 봇 개발자의 계정입니다."
-                )
+                reply = developer_reply("ko", self.config)
             elif command in {"/coffee", "/donate"}:
-                reply = coffee_reply("ko")
+                reply = coffee_reply("ko", self.config)
             else:
                 reply = "사용 가능한 명령어를 보려면 /help를 보내주세요."
 

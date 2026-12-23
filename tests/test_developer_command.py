@@ -17,6 +17,7 @@ class DeveloperCommandTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.config = dataclasses.replace(
             make_config(Path(temporary.name)), subscriptions_enabled=True,
+            developer_url="https://example.invalid/contact",
         )
         self.logger = logging.getLogger(f"developer-command-{id(self)}")
         self.logger.handlers = [logging.NullHandler()]
@@ -74,12 +75,17 @@ class DeveloperCommandTests(unittest.TestCase):
                 self.assertFalse(self.watcher.state.is_subscribed("111222"))
                 self.assertEqual(self.watcher.cgv.mock_calls, [])
 
+    def test_no_personal_link_without_configuration(self):
+        self.watcher = self.make_watcher(developer_url="")
+        self.assertNotIn("https://", self.command("/developer"))
+
     def test_user_docs_and_botfather_list_include_developer(self):
         root = Path(__file__).resolve().parents[1]
         readme = (root / "README.md").read_text(encoding="utf-8")
         development = (root / "DEVELOPMENT.md").read_text(encoding="utf-8")
         self.assertIn("`/developer`", readme)
-        self.assertIn("https://example.invalid/contact", readme)
+        self.assertNotIn("https://example.invalid/contact", readme)
+        self.assertIn("DEVELOPER_URL", development)
         self.assertIn("developer - 개발자 인스타그램 문의", development)
 
 

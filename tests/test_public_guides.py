@@ -69,7 +69,16 @@ class PublicGuideTests(unittest.TestCase):
             for command in ("/description", "/desc@YongamBot", "/description@YongamBot"):
                 self.assertEqual(self.command(command), expected)
 
+    def test_empty_and_partial_support_settings(self):
+        self.assertNotIn("https://", self.command("/coffee"))
+        self.watcher = self.make_watcher(coffee_url="https://example.invalid/one")
+        text = self.command("/donate")
+        self.assertIn("https://example.invalid/one", text)
+        self.assertNotIn("카카오페이", text)
+
     def test_donation_commands_offer_both_links_in_both_languages(self):
+        self.watcher = self.make_watcher(kakao_pay_url="https://example.invalid/kakaopay",
+                                         coffee_url="https://example.invalid/coffee")
         chat = self.config.telegram_chat_id
         for language in ("ko", "en"):
             self.watcher.state.set_language(chat, language)

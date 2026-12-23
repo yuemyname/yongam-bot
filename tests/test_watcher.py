@@ -4659,7 +4659,8 @@ class WatcherIntegrationTests(unittest.TestCase):
     def test_coffee_command_shows_buy_me_a_coffee_donation_link(self):
         with tempfile.TemporaryDirectory() as temporary:
             config = dataclasses.replace(
-                make_config(Path(temporary)), subscriptions_enabled=True
+                make_config(Path(temporary)), subscriptions_enabled=True,
+                coffee_url="https://example.invalid/coffee",
             )
             logger = logging.getLogger(f"watcher-coffee-{id(self)}")
             logger.handlers = [logging.NullHandler()]

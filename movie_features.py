@@ -75,13 +75,29 @@ def signup_imax_channel_intro(lang):
         "The channel covers every film. If you only want alerts for certain movies, choose them below. 🍿")
 
 
-def coffee_reply(lang):
+def developer_reply(lang, config):
+    if not config.developer_url:
+        return choose(lang, "현재 등록된 개발자 문의 링크가 없습니다.",
+                      "No developer contact link is configured.")
+    return choose(lang,
+        f"💬 개발자에게 문의하기\n\n문의와 오류 제보는 아래 링크로 DM을 보내주세요.\n"
+        f"{config.developer_url}\n\nCGV 공식 고객센터가 아닌, 용아맥 알림 봇 개발자의 계정입니다.",
+        f"💬 Developer contact (not CGV support)\n{config.developer_url}")
+
+
+def coffee_reply(lang, config):
     title = choose(lang, "☕ 개발자에게 커피 한 잔 후원하기", "☕ Buy the developer a coffee")
     kakao = choose(lang, "카카오페이", "Kakao Pay")
     note = choose(lang, "후원 여부와 관계없이 모든 알림 기능은 동일하게 제공됩니다.",
                   "All alerts are available regardless of donations.")
-    return (f"{title}\n\n{kakao}: https://example.invalid/kakaopay\n"
-            f"Buy Me a Coffee: https://example.invalid/coffee\n\n{note}")
+    links = []
+    if config.kakao_pay_url:
+        links.append(f"{kakao}: {config.kakao_pay_url}")
+    if config.coffee_url:
+        links.append(f"Buy Me a Coffee: {config.coffee_url}")
+    if not links:
+        return choose(lang, "현재 등록된 후원 링크가 없습니다.", "No donation links are configured.")
+    return title + "\n\n" + "\n".join(links) + "\n\n" + note
 
 
 def optional_movie_rule(lang):
@@ -696,9 +712,9 @@ class MovieWatcherMixin:
         if command in {"/stop", "/unsubscribe"}:
             return "🔕 Unsubscribed. /start to subscribe again.\n/language — Language" + ("\nNew subscriptions are currently closed." if not self.config.new_subscriptions_enabled else "")
         if command == "/developer":
-            return "💬 Developer contact (not CGV support)\nhttps://example.invalid/contact"
+            return developer_reply(lang, self.config)
         if command in {"/coffee", "/donate"}:
-            return coffee_reply(lang)
+            return coffee_reply(lang, self.config)
         if re.fullmatch(r"/(mode.*|alert|day.*|date.*|time.*|seat.*|count.*)", command):
             if not self.state.is_subscribed(chat_id):
                 return "Please subscribe with /start first."
